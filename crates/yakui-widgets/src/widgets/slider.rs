@@ -187,6 +187,12 @@ impl Widget for SliderWidget {
 
     fn event(&mut self, _ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
         match event {
+            WidgetEvent::InputCancelled => {
+                self.dragging = false;
+                self.pending_value = None;
+                self.confirmed = false;
+                EventResponse::Bubble
+            }
             WidgetEvent::FocusChanged { focused, .. } => {
                 self.focused = *focused;
                 EventResponse::Bubble

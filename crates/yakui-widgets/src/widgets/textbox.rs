@@ -412,6 +412,11 @@ impl Widget for TextBoxWidget {
         let editor = editor_ref.as_mut().unwrap();
 
         match event {
+            WidgetEvent::InputCancelled => {
+                self.drag = DragState::None;
+                self.activated = false;
+                EventResponse::Bubble
+            }
             WidgetEvent::FocusChanged { focused, .. } => {
                 self.active = *focused;
                 if !focused {

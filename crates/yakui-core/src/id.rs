@@ -2,26 +2,35 @@ use std::fmt;
 
 use thunderdome::Index;
 
-/// Identifies a widget in the yakui DOM.
+/// Identifies a widget in one yakui DOM. Handles from independent DOMs,
+/// including retired/replaced contexts, never alias.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct WidgetId(Index);
+pub struct WidgetId {
+    index: Index,
+    pub(crate) owner: u64,
+}
 
 impl WidgetId {
     #[inline]
-    pub(crate) fn new(index: Index) -> Self {
-        Self(index)
+    pub(crate) fn new(index: Index, owner: u64) -> Self {
+        Self { index, owner }
     }
 
     #[inline]
     pub(crate) fn index(&self) -> Index {
-        self.0
+        self.index
     }
 }
 
 impl fmt::Debug for WidgetId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WidgetId({}, {})", self.0.slot(), self.0.generation())
+        write!(
+            f,
+            "WidgetId({}, {}, {})",
+            self.owner,
+            self.index.slot(),
+            self.index.generation()
+        )
     }
 }
 

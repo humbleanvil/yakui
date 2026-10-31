@@ -172,12 +172,19 @@ impl Widget for CheckboxWidget {
             WidgetEvent::KeyChanged {
                 key: KeyCode::Enter | KeyCode::NumpadEnter,
                 down,
+                repeat,
                 ..
             } => {
-                if *down {
+                if *down && !repeat {
                     self.just_toggled = true;
                 }
                 EventResponse::Sink
+            }
+            WidgetEvent::InputCancelled => {
+                self.mouse_down = false;
+                self.just_toggled = false;
+                self.hovering = false;
+                EventResponse::Bubble
             }
             _ => EventResponse::Bubble,
         }

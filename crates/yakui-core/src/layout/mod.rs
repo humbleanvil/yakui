@@ -18,6 +18,7 @@ use crate::widget::LayoutContext;
 #[derive(Debug)]
 pub struct LayoutDom {
     nodes: Arena<LayoutDomNode>,
+    owner: Option<u64>,
     clip_stack: Vec<WidgetId>,
 
     unscaled_viewport: Rect,
@@ -51,6 +52,7 @@ impl LayoutDom {
     pub fn new() -> Self {
         Self {
             nodes: Arena::new(),
+            owner: None,
             clip_stack: Vec::new(),
 
             unscaled_viewport: Rect::ONE,
@@ -68,11 +70,16 @@ impl LayoutDom {
 
     /// Get a widget's layout information.
     pub fn get(&self, id: WidgetId) -> Option<&LayoutDomNode> {
-        self.nodes.get(id.index())
+        (self.owner == Some(id.owner))
+            .then(|| self.nodes.get(id.index()))
+            .flatten()
     }
 
     /// Get a mutable reference to a widget's layout information.
     pub fn get_mut(&mut self, id: WidgetId) -> Option<&mut LayoutDomNode> {
+        if self.owner != Some(id.owner) {
+            return None;
+        }
         self.nodes.get_mut(id.index())
     }
 
@@ -119,6 +126,10 @@ impl LayoutDom {
         profiling::scope!("LayoutDom::calculate_all");
         log::debug!("LayoutDom::calculate_all()");
 
+        if self.owner != Some(dom.root().owner) {
+            self.nodes.clear();
+            self.owner = Some(dom.root().owner);
+        }
         self.clip_stack.clear();
         self.interest_mouse.clear();
 

@@ -53,6 +53,12 @@ impl Yakui {
         response == EventResponse::Sink
     }
 
+    /// Whether this key's original physical press still belongs to the current
+    /// focus. See [`InputState::key_held`].
+    pub fn key_held(&self, key: crate::input::KeyCode) -> bool {
+        self.input.key_held(key)
+    }
+
     /// Creates a texture for use within yakui.
     pub fn add_texture(&mut self, texture: Texture) -> ManagedTextureId {
         self.paint.add_texture(texture)
@@ -114,7 +120,9 @@ impl Yakui {
         self.layout.sync_removals(&self.dom.removed_nodes());
         self.layout
             .calculate_all(&self.dom, &self.input, &self.paint);
+        context::bind_dom(&self.dom);
         self.input.finish(&self.dom, &self.layout);
+        context::unbind_dom();
     }
 
     /// Calculates the geometry needed to render the current state and gives

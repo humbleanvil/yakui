@@ -271,12 +271,19 @@ impl Widget for ButtonWidget {
             WidgetEvent::KeyChanged {
                 key: KeyCode::Enter | KeyCode::NumpadEnter,
                 down,
+                repeat,
                 ..
             } => {
-                if *down {
+                if *down && !repeat {
                     self.clicked = true;
                 }
                 EventResponse::Sink
+            }
+            WidgetEvent::InputCancelled => {
+                self.mouse_down = false;
+                self.clicked = false;
+                self.hovering = false;
+                EventResponse::Bubble
             }
             _ => EventResponse::Bubble,
         }

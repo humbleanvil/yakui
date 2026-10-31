@@ -42,6 +42,21 @@ pub enum Event {
         modifiers: Option<Modifiers>,
     },
 
+    /// An OS keyboard repeat, rather than a fresh physical press. Repeats are
+    /// delivered only while the original press and focus are still live.
+    KeyRepeated {
+        /// The repeated key.
+        key: KeyCode,
+        /// Modifiers pressed for this event.
+        modifiers: Option<Modifiers>,
+    },
+
+    /// Cancel transient interaction when focus, input ownership or the source
+    /// context is invalidated. Clears focus, pointer presses and queued actions.
+    /// A missing release does not block the next fresh physical press. Hosts
+    /// must report keyboard autorepeat with `KeyRepeated`, not a fresh down.
+    CancelInput,
+
     /// The state of the keyboard modifiers keys changed.
     ModifiersChanged(Modifiers),
 
@@ -105,6 +120,9 @@ pub enum WidgetEvent {
         /// Whether the key is down or up.
         down: bool,
 
+        /// Whether this is a repeat of an already held key.
+        repeat: bool,
+
         /// The current state of the keyboard modifier keys.
         modifiers: Modifiers,
     },
@@ -114,6 +132,10 @@ pub enum WidgetEvent {
 
     /// Preedit text was sent to the widget.
     TextPreedit(String, Option<(usize, usize)>),
+
+    /// Cancel all transient presses, drags and queued actions in this widget.
+    /// Persistent editor contents, cursor position and scroll offsets survive.
+    InputCancelled,
 
     /// The widget was focused or unfocused.
     FocusChanged {

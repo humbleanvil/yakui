@@ -25,6 +25,9 @@ pub struct InputState {
     /// State of the keyboard modifier keys
     modifiers: Cell<Modifiers>,
 
+    // A repeat belongs to the focus that received the original physical down.
+    keys: RefCell<HashMap<KeyCode, Option<WidgetId>>>,
+
     /// Details about widgets and their mouse intersections.
     intersections: RefCell<Intersections>,
 
@@ -78,11 +81,6 @@ struct Intersections {
     /// that sunk a hover event will continue to occupy that space even if we
     /// don't send it more events.
     mouse_entered_and_sunk: Vec<WidgetId>,
-
-    /// All widgets that had the corresponding mouse button pressed while the
-    /// mouse cursor was over them.
-    #[allow(unused)]
-    mouse_down_in: HashMap<MouseButton, Vec<WidgetId>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,11 +118,11 @@ impl InputState {
                 buttons: HashMap::new(),
             }),
             modifiers: Cell::new(Modifiers::default()),
+            keys: RefCell::new(HashMap::new()),
             intersections: RefCell::new(Intersections {
                 mouse_hit: Vec::new(),
                 mouse_entered: Vec::new(),
                 mouse_entered_and_sunk: Vec::new(),
-                mouse_down_in: HashMap::new(),
             }),
             focus: Cell::new(None),
             focus_navigation: Cell::new(false),
@@ -145,6 +143,17 @@ impl InputState {
 
     /// Finish applying input events for this frame.
     pub fn finish(&self, dom: &Dom, layout: &LayoutDom) {
+        // Layout can move widgets under a stationary pointer. Never route a
+        // release using the previous frame's intersections.
+        self.mouse_hit_test(dom, layout);
+        self.send_mouse_leave(dom, layout);
+        self.send_mouse_enter(dom, layout);
+        if self.focus.get().is_some_and(|id| dom.get(id).is_none()) {
+            self.set_focus(None, false);
+            self.text_input_enabled.set(false);
+            self.text_cursor.set(None);
+        }
+        self.notify_focus(dom, layout);
         self.settle_buttons();
         self.handle_navigation(dom, layout);
     }
@@ -224,11 +233,6 @@ impl InputState {
                 EventResponse::Bubble
             }
             Event::MouseButtonChanged { button, down } => {
-                // Left clicking clears focus, unless the widget handling the event sets the
-                // same focus again
-                if button == MouseButton::One && down {
-                    self.set_focus(None, false);
-                }
                 self.mouse_button_changed(dom, layout, button, down)
             }
             Event::MouseScroll { delta } => self.send_mouse_scroll(dom, layout, delta),
@@ -237,6 +241,17 @@ impl InputState {
                 down,
                 modifiers,
             } => self.keyboard_key_changed(dom, layout, key, down, modifiers),
+            Event::KeyRepeated { key, modifiers } => {
+                if self.key_held(key) {
+                    self.keyboard_key_changed(dom, layout, key, true, modifiers)
+                } else {
+                    EventResponse::Bubble
+                }
+            }
+            Event::CancelInput => {
+                self.cancel(dom, layout);
+                EventResponse::Bubble
+            }
             Event::ModifiersChanged(modifiers) => self.modifiers_changed(modifiers),
             Event::TextInput(c) => self.text_input(dom, layout, c),
             Event::TextPreedit(text, position) => self.text_preedit(dom, layout, text, position),
@@ -251,6 +266,35 @@ impl InputState {
         self.notify_focus(dom, layout);
 
         res
+    }
+
+    /// Whether a key is held by the current focus. Platform bridges use this
+    /// to discard text accompanying stale autorepeat after input cancellation.
+    pub fn key_held(&self, key: KeyCode) -> bool {
+        self.keys
+            .borrow()
+            .get(&key)
+            .is_some_and(|focus| *focus == self.focus.get())
+    }
+
+    fn cancel(&self, dom: &Dom, layout: &LayoutDom) {
+        self.keys.borrow_mut().clear();
+        self.mouse.borrow_mut().buttons.clear();
+        self.modifiers.set(Modifiers::default());
+        self.pending_navigation.set(None);
+        self.set_focus(None, false);
+        self.notify_focus(dom, layout);
+        // All live widgets may hold a queued response, not only the focused or
+        // hovered one. Notify each once; do not synthesize a clickable release.
+        let mut queue = vec![dom.root()];
+        while let Some(id) = queue.pop() {
+            let mut node = dom.get_mut(id).unwrap();
+            queue.extend_from_slice(&node.children);
+            self.fire_event(dom, layout, id, &mut node, &WidgetEvent::InputCancelled);
+        }
+        self.mouse_moved(dom, layout, None);
+        self.text_input_enabled.set(false);
+        self.text_cursor.set(None);
     }
 
     fn notify_focus(&self, dom: &Dom, layout: &LayoutDom) {
@@ -328,7 +372,7 @@ impl InputState {
             match (state.is_down(), down) {
                 // If the state didn't actually change, leave the current value
                 // alone.
-                (true, true) | (false, false) => (),
+                (true, true) | (false, false) => return EventResponse::Bubble,
 
                 (false, true) => {
                     *state = ButtonState::JustDown;
@@ -340,6 +384,11 @@ impl InputState {
             }
         }
 
+        // Only an actual transition clears focus. Duplicate downs must not
+        // clear it while the original press remains held.
+        if button == MouseButton::One && down {
+            self.set_focus(None, false);
+        }
         self.send_button_change(dom, layout, button, down)
     }
 
@@ -351,8 +400,29 @@ impl InputState {
         down: bool,
         modifiers: Option<Modifiers>,
     ) -> EventResponse {
+        let repeat = if down {
+            let mut keys = self.keys.borrow_mut();
+            if let Some(owner) = keys.get(&key) {
+                if *owner != self.focus.get() {
+                    return EventResponse::Bubble;
+                }
+                true
+            } else {
+                keys.insert(key, self.focus.get());
+                false
+            }
+        } else {
+            self.keys.borrow_mut().remove(&key);
+            false
+        };
         let modifiers = modifiers.unwrap_or(self.modifiers.get());
-        let res = self.send_key_to_focus(dom, layout, key, down, modifiers);
+        let event = WidgetEvent::KeyChanged {
+            key,
+            down,
+            repeat,
+            modifiers,
+        };
+        let res = self.send_key_to_focus(dom, layout, &event);
         if res == EventResponse::Sink {
             // don't attempt key navigation
             return res;
@@ -364,9 +434,7 @@ impl InputState {
         &self,
         dom: &Dom,
         layout: &LayoutDom,
-        key: KeyCode,
-        down: bool,
-        modifiers: Modifiers,
+        event: &WidgetEvent,
     ) -> EventResponse {
         let Some(id) = self.focus.get() else {
             return EventResponse::Bubble;
@@ -385,12 +453,7 @@ impl InputState {
         // Panic safety: if this node is in the layout DOM, it must be
         // in the DOM.
         let mut node = dom.get_mut(id).unwrap();
-        let event = WidgetEvent::KeyChanged {
-            key,
-            down,
-            modifiers,
-        };
-        self.fire_event(dom, layout, id, &mut node, &event)
+        self.fire_event(dom, layout, id, &mut node, event)
     }
 
     fn key_navigate(&self, key: KeyCode, down: bool, modifiers: Modifiers) -> EventResponse {
