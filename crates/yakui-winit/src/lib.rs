@@ -78,6 +78,7 @@ impl YakuiWinit {
         }
 
         match event {
+            WindowEvent::Focused(false) => state.handle_event(Event::CancelInput),
             WindowEvent::Resized(size) => {
                 let size = Vec2::new(size.width as f32, size.height as f32);
                 state.set_surface_size(size);
@@ -141,6 +142,15 @@ impl YakuiWinit {
                 state.handle_event(Event::ModifiersChanged(from_winit_modifiers(mods.state())))
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                let key = match event.physical_key {
+                    winit::keyboard::PhysicalKey::Code(k) => from_winit_key(k),
+                    winit::keyboard::PhysicalKey::Unidentified(_) => None,
+                };
+                // A repeat after focus loss has no live original press. Drop
+                // both its key and text, while accepting the first fresh down.
+                if event.repeat && key.is_none_or(|key| !state.key_held(key)) {
+                    return false;
+                }
                 if event.state == ElementState::Pressed {
                     if let Some(text) = event.text.as_ref() {
                         for c in text.chars() {
@@ -148,21 +158,24 @@ impl YakuiWinit {
                         }
                     }
                 }
-                let key = match event.physical_key {
-                    winit::keyboard::PhysicalKey::Code(k) => from_winit_key(k),
-                    winit::keyboard::PhysicalKey::Unidentified(_) => None,
-                };
                 if let Some(key) = key {
                     let pressed = match event.state {
                         ElementState::Pressed => true,
                         ElementState::Released => false,
                     };
 
-                    state.handle_event(Event::KeyChanged {
-                        key,
-                        down: pressed,
-                        modifiers: None,
-                    })
+                    if event.repeat {
+                        state.handle_event(Event::KeyRepeated {
+                            key,
+                            modifiers: None,
+                        })
+                    } else {
+                        state.handle_event(Event::KeyChanged {
+                            key,
+                            down: pressed,
+                            modifiers: None,
+                        })
+                    }
                 } else {
                     false
                 }

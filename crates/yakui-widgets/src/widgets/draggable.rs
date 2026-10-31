@@ -67,6 +67,10 @@ impl Widget for DraggableWidget {
 
     fn event(&mut self, ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
         match *event {
+            WidgetEvent::InputCancelled => {
+                self.current_drag = None;
+                EventResponse::Bubble
+            }
             WidgetEvent::MouseButtonChanged {
                 button: MouseButton::One,
                 down,

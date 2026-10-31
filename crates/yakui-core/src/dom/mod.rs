@@ -8,10 +8,11 @@ mod root;
 
 use std::any::{type_name, TypeId};
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::VecDeque;
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::mem::replace;
 use std::panic::Location;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anymap::AnyMap;
 use thunderdome::Arena;
@@ -34,6 +35,7 @@ struct DomInner {
     stack: RefCell<Vec<WidgetId>>,
     removed_nodes: RefCell<Vec<WidgetId>>,
     root: WidgetId,
+    builds: RefCell<Vec<ChildBuild>>,
     globals: RefCell<AnyMap>,
     dynamic_scope: DynamicScope,
 }
@@ -53,9 +55,8 @@ pub struct DomNode {
     /// Which set of dynamically scoped variables this node is bound to.
     pub dynamic_scope_index: Option<usize>,
 
-    /// Used when building the tree. The index of the next child if a new child
-    /// starts being built.
-    next_child: usize,
+    // Keys are local to the parent and this DOM, not application identities.
+    key: Option<u64>,
 
     /// The callsite that called this Widget. Mark functions that create multiple widgets with `#[track_caller]` if you want them to be 'treated' as a single widget.
     /// I.e. all the widgets under that function will share the same callsite (aka that which called said function).
@@ -82,19 +83,23 @@ impl Dom {
 
         self.inner.dynamic_scope.clear();
 
-        let mut nodes = self.inner.nodes.borrow_mut();
-        let root = nodes.get_mut(self.inner.root.index()).unwrap();
-        root.next_child = 0;
+        self.inner.removed_nodes.borrow_mut().clear();
+        assert!(
+            self.inner.builds.borrow().is_empty(),
+            "Previous DOM build unfinished"
+        );
+        self.start_children(self.inner.root);
     }
 
     /// End the DOM's build phase.
     pub fn finish(&self) {
         log::debug!("Dom::finish()");
 
-        let mut nodes = self.inner.nodes.borrow_mut();
-        let mut removed_nodes = self.inner.removed_nodes.borrow_mut();
-        let root = self.inner.root;
-        trim_children(&mut nodes, &mut removed_nodes, root);
+        self.finish_children(self.inner.root);
+        assert!(
+            self.inner.builds.borrow().is_empty(),
+            "Unclosed widget build"
+        );
     }
 
     /// Tells how many nodes are currently in the DOM.
@@ -153,7 +158,7 @@ impl Dom {
         let nodes = self.inner.nodes.borrow();
         let index = id.index();
 
-        if nodes.contains(index) {
+        if id.owner == self.inner.root.owner && nodes.contains(index) {
             Some(Ref::map(nodes, |nodes| nodes.get(index).unwrap()))
         } else {
             None
@@ -165,7 +170,7 @@ impl Dom {
         let nodes = self.inner.nodes.borrow_mut();
         let index = id.index();
 
-        if nodes.contains(index) {
+        if id.owner == self.inner.root.owner && nodes.contains(index) {
             Some(RefMut::map(nodes, |nodes| nodes.get_mut(index).unwrap()))
         } else {
             None
@@ -200,11 +205,102 @@ impl Dom {
     /// After calling this method, children can be added to this widget.
     #[track_caller]
     pub fn begin_widget<T: Widget>(&self, props: T::Props<'_>) -> Response<T::Response> {
+        self.begin_widget_inner::<T>(None, props)
+    }
+
+    /// Begin a widget whose state follows `key` through sibling reordering.
+    ///
+    /// Keys must be unique among this parent's keyed children in a build.
+    /// Identity also includes widget type and callsite; changing either retires
+    /// the entire old subtree. Removing a key for a build retires its state;
+    /// reinsertion, reparenting and a new DOM create independent lifetimes.
+    /// Unkeyed siblings match by their ordinal among unkeyed children.
+    /// Keys and WidgetIds are ephemeral and scoped to this DOM.
+    ///
+    /// # Panics
+    /// Panics on duplicate sibling keys, before building the duplicate widget.
+    #[track_caller]
+    pub fn begin_widget_keyed<T: Widget>(
+        &self,
+        key: u64,
+        props: T::Props<'_>,
+    ) -> Response<T::Response> {
+        self.begin_widget_inner::<T>(Some(key), props)
+    }
+
+    /// Keyed counterpart of [`Dom::do_widget`]. See [`Dom::begin_widget_keyed`].
+    #[track_caller]
+    pub fn do_widget_keyed<T: Widget>(
+        &self,
+        key: u64,
+        props: T::Props<'_>,
+    ) -> Response<T::Response> {
+        let response = self.begin_widget_keyed::<T>(key, props);
+        self.end_widget::<T>(response.id);
+        response
+    }
+
+    #[track_caller]
+    fn begin_widget_inner<T: Widget>(
+        &self,
+        key: Option<u64>,
+        props: T::Props<'_>,
+    ) -> Response<T::Response> {
+        let caller = Location::caller();
         log::trace!("begin_widget::<{}>({props:#?}", type_name::<T>());
 
         let (id, mut widget, callsite) = {
             let mut nodes = self.inner.nodes.borrow_mut();
-            let id = next_widget(&mut nodes, self.current());
+            let mut builds = self.inner.builds.borrow_mut();
+            let build = builds.last_mut().expect("Widget outside DOM build");
+            assert_eq!(build.parent, self.current());
+            let candidate = if let Some(key) = key {
+                let keyed = build.keyed.get_or_insert_with(HashMap::new);
+                match keyed.entry(key) {
+                    Entry::Occupied(mut entry) => Some(
+                        entry
+                            .get_mut()
+                            .take()
+                            .unwrap_or_else(|| panic!("Duplicate sibling widget key {key}")),
+                    ),
+                    Entry::Vacant(entry) => {
+                        entry.insert(None);
+                        None
+                    }
+                }
+            } else {
+                build.unkeyed.pop_front()
+            };
+            let candidate = candidate.filter(|&id| {
+                let node = nodes.get(id.index()).unwrap();
+                if key.is_some()
+                    && (node.widget.as_ref().type_id() != TypeId::of::<T>()
+                        || node.callsite != caller)
+                {
+                    remove_subtrees(&mut nodes, &mut self.inner.removed_nodes.borrow_mut(), [id]);
+                    false
+                } else {
+                    true
+                }
+            });
+            let id = candidate.unwrap_or_else(|| {
+                WidgetId::new(
+                    nodes.insert(DomNode {
+                        widget: Box::new(DummyWidget),
+                        parent: Some(self.current()),
+                        children: Vec::new(),
+                        key,
+                        dynamic_scope_index: None,
+                        callsite: caller,
+                    }),
+                    self.inner.root.owner,
+                )
+            });
+            nodes
+                .get_mut(self.current().index())
+                .unwrap()
+                .children
+                .push(id);
             self.inner.stack.borrow_mut().push(id);
 
             // Component::update needs mutable access to both the widget and the
@@ -214,14 +310,15 @@ impl Dom {
             let widget = replace(&mut node.widget, Box::new(DummyWidget));
 
             node.dynamic_scope_index = self.inner.dynamic_scope.current_scope();
-            node.next_child = 0;
             (id, widget, node.callsite)
         };
+
+        self.start_children(id);
 
         // Potentially recreate the widget, then update it.
         let response = {
             let is_type_different = widget.as_ref().type_id() != TypeId::of::<T>();
-            let is_callsite_different = callsite != Location::caller();
+            let is_callsite_different = callsite != caller;
 
             if is_callsite_different || is_type_different {
                 widget = Box::new(T::new());
@@ -237,7 +334,7 @@ impl Dom {
             let mut nodes = self.inner.nodes.borrow_mut();
             let node = nodes.get_mut(id.index()).unwrap();
             node.widget = widget;
-            node.callsite = Location::caller();
+            node.callsite = caller;
         }
 
         Response::new(id, response)
@@ -257,9 +354,49 @@ impl Dom {
             "Dom::end_widget did not match the input widget."
         );
 
+        self.finish_children(id);
+    }
+
+    fn start_children(&self, id: WidgetId) {
         let mut nodes = self.inner.nodes.borrow_mut();
-        let mut removed_nodes = self.inner.removed_nodes.borrow_mut();
-        trim_children(&mut nodes, &mut removed_nodes, id);
+        let mut old = std::mem::take(&mut nodes.get_mut(id.index()).unwrap().children);
+        let mut build = ChildBuild {
+            parent: id,
+            unkeyed: VecDeque::new(),
+            keyed: None,
+        };
+        for child in old.drain(..) {
+            if let Some(key) = nodes.get(child.index()).unwrap().key {
+                build
+                    .keyed
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key, Some(child));
+            } else {
+                build.unkeyed.push_back(child);
+            }
+        }
+        nodes.get_mut(id.index()).unwrap().children = old;
+        self.inner.builds.borrow_mut().push(build);
+    }
+
+    fn finish_children(&self, id: WidgetId) {
+        let build = self
+            .inner
+            .builds
+            .borrow_mut()
+            .pop()
+            .expect("No widget build");
+        assert_eq!(build.parent, id);
+        remove_subtrees(
+            &mut self.inner.nodes.borrow_mut(),
+            &mut self.inner.removed_nodes.borrow_mut(),
+            build.unkeyed.into_iter().chain(
+                build
+                    .keyed
+                    .into_iter()
+                    .flat_map(|keyed| keyed.into_values().flatten()),
+            ),
+        );
     }
 
     /// Returns access to the DOM's dynamic scope container.
@@ -270,12 +407,16 @@ impl Dom {
 
 impl DomInner {
     fn new() -> Self {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        let owner = NEXT_OWNER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("Yakui DOM identity exhausted");
         let mut nodes = Arena::new();
         let root = nodes.insert(DomNode {
             widget: Box::new(RootWidget),
             parent: None,
             children: Vec::new(),
-            next_child: 0,
+            key: None,
             dynamic_scope_index: None,
             callsite: Location::caller(),
         });
@@ -285,55 +426,35 @@ impl DomInner {
             nodes: RefCell::new(nodes),
             removed_nodes: RefCell::new(Vec::new()),
             stack: RefCell::new(Vec::new()),
-            root: WidgetId::new(root),
+            root: WidgetId::new(root, owner),
+            builds: RefCell::new(Vec::new()),
             dynamic_scope: DynamicScope::new(),
         }
     }
 }
 
-#[track_caller]
-fn next_widget(nodes: &mut Arena<DomNode>, parent_id: WidgetId) -> WidgetId {
-    let parent = nodes.get_mut(parent_id.index()).unwrap();
-    if parent.next_child < parent.children.len() {
-        let id = parent.children[parent.next_child];
-        parent.next_child += 1;
-        id
-    } else {
-        let index = nodes.insert(DomNode {
-            widget: Box::new(DummyWidget),
-            parent: Some(parent_id),
-            children: Vec::new(),
-            next_child: 0,
-            dynamic_scope_index: None,
-            callsite: Location::caller(),
-        });
+// One candidate index per active parent, and ordered output in DomNode::children.
+// Every prior child is indexed/matched/retired once. No sibling scans or inserts.
+struct ChildBuild {
+    parent: WidgetId,
+    unkeyed: VecDeque<WidgetId>,
+    // Some(id): previous candidate; None: key claimed in the current build.
+    // The same index detects duplicates without a second set of keys.
+    keyed: Option<HashMap<u64, Option<WidgetId>>>,
+}
 
-        let id = WidgetId::new(index);
-
-        let parent = nodes.get_mut(parent_id.index()).unwrap();
-        parent.children.push(id);
-        parent.next_child += 1;
-        id
+fn remove_subtrees(
+    nodes: &mut Arena<DomNode>,
+    removed_nodes: &mut Vec<WidgetId>,
+    roots: impl IntoIterator<Item = WidgetId>,
+) {
+    let mut queue: VecDeque<_> = roots.into_iter().collect();
+    while let Some(id) = queue.pop_front() {
+        let node = nodes.remove(id.index()).unwrap();
+        removed_nodes.push(id);
+        queue.extend(node.children);
     }
 }
 
-/// Remove children from the given node that weren't present in the latest
-/// traversal through the tree.
-fn trim_children(nodes: &mut Arena<DomNode>, removed_nodes: &mut Vec<WidgetId>, id: WidgetId) {
-    let node = nodes.get_mut(id.index()).unwrap();
-
-    if node.next_child < node.children.len() {
-        let mut queue: VecDeque<WidgetId> = VecDeque::new();
-        let to_drop = &node.children[node.next_child..];
-        queue.extend(to_drop);
-        removed_nodes.extend_from_slice(to_drop);
-
-        node.children.truncate(node.next_child);
-
-        while let Some(child_id) = queue.pop_front() {
-            removed_nodes.push(child_id);
-            let child = nodes.remove(child_id.index()).unwrap();
-            queue.extend(child.children);
-        }
-    }
-}
+#[cfg(test)]
+mod tests;
