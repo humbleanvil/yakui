@@ -2,7 +2,7 @@ use crate::dom::Dom;
 use crate::event::{Event, EventResponse};
 use crate::geometry::{Rect, Vec2};
 use crate::id::ManagedTextureId;
-use crate::input::InputState;
+use crate::input::{InputState, InvalidInputScope};
 use crate::layout::LayoutDom;
 use crate::paint::{PaintDom, PaintLimits, Texture};
 use crate::{context, WidgetId};
@@ -57,6 +57,33 @@ impl Yakui {
     /// focus. See [`InputState::key_held`].
     pub fn key_held(&self, key: crate::input::KeyCode) -> bool {
         self.input.key_held(key)
+    }
+
+    /// The current focused widget. This is a local DOM handle, not application identity.
+    pub fn focused_widget(&self) -> Option<WidgetId> {
+        self.input.focus()
+    }
+
+    /// The exclusive input root, including a retired root that still blocks input.
+    pub fn input_scope(&self) -> Option<WidgetId> {
+        self.input.input_scope()
+    }
+
+    /// Restrict input and navigation to one live subtree, or explicitly clear it.
+    ///
+    /// Call between DOM builds. Changing the root cancels held gestures, repeats
+    /// and queued activations and clears focus. A known pointer position survives
+    /// the transition so a fresh press does not require pointer movement.
+    /// Reapplying the same live root is inert. Invalid roots leave state unchanged.
+    /// If the installed root is later removed, input stays blocked until an
+    /// explicit clear or valid replacement. Clearing never restores focus or
+    /// replays input; callers may request a still-live focus afterwards.
+    /// Scoped input is consumed even outside the root's rectangle.
+    pub fn set_input_scope(&mut self, root: Option<WidgetId>) -> Result<(), InvalidInputScope> {
+        context::bind_dom(&self.dom);
+        let result = self.input.set_input_scope(&self.dom, &self.layout, root);
+        context::unbind_dom();
+        result
     }
 
     /// Creates a texture for use within yakui.
@@ -118,6 +145,9 @@ impl Yakui {
 
         self.dom.finish();
         self.layout.sync_removals(&self.dom.removed_nodes());
+        context::bind_dom(&self.dom);
+        self.input.sync_scope(&self.dom, &self.layout);
+        context::unbind_dom();
         self.layout
             .calculate_all(&self.dom, &self.input, &self.paint);
         context::bind_dom(&self.dom);

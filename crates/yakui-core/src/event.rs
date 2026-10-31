@@ -68,6 +68,12 @@ pub enum Event {
     /// Follows winit's `Ime::Preedit`
     TextPreedit(String, Option<(usize, usize)>),
 
+    /// Commit an input-method composition. Unlike ordinary `TextInput`, this
+    /// preserves composition ownership so a late commit after cancellation or
+    /// focus transfer cannot insert into the next editor. A commit without a
+    /// preceding preedit is accepted by the current focus.
+    TextCommit(String),
+
     /// Request focus of a specific widget, or clear focus if `None`.
     RequestFocus(Option<WidgetId>),
 }

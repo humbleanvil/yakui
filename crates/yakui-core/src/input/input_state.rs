@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::Vec2;
 use smallvec::SmallVec;
@@ -19,6 +19,10 @@ use super::{KeyCode, Modifiers};
 /// widgets.
 #[derive(Debug)]
 pub struct InputState {
+    // A removed root remains installed with an empty membership: fail closed.
+    scope: RefCell<Option<InputScope>>,
+    cancelling: Cell<bool>,
+    composition: Cell<Composition>,
     /// State for the mouse, like buttons and position.
     mouse: RefCell<Mouse>,
 
@@ -51,6 +55,55 @@ pub struct InputState {
 
     /// If there's a text input active with a cursor, this will be set and forwarded to the window.
     text_cursor: Cell<Option<(Rect, i32)>>,
+}
+
+#[derive(Debug)]
+struct InputScope {
+    root: WidgetId,
+    // Derived once per DOM build. Event handlers can request focus while a
+    // DomNode is mutably borrowed, so admission cannot borrow the DOM there.
+    members: HashSet<WidgetId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Composition {
+    Idle,
+    Active(WidgetId),
+    Cancelled,
+}
+
+/// The requested input-scope root is retired or belongs to another context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidInputScope;
+
+impl std::fmt::Display for InvalidInputScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("input scope must name a live widget in this context")
+    }
+}
+
+impl std::error::Error for InvalidInputScope {}
+
+impl InputScope {
+    fn new(dom: &Dom, root: WidgetId) -> Self {
+        let mut scope = Self {
+            root,
+            members: HashSet::new(),
+        };
+        scope.refresh(dom);
+        scope
+    }
+
+    fn refresh(&mut self, dom: &Dom) {
+        self.members.clear();
+        let mut pending = vec![self.root];
+        while let Some(id) = pending.pop() {
+            if let Some(node) = dom.get(id) {
+                self.members.insert(id);
+                pending.extend_from_slice(&node.children);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -113,6 +166,9 @@ impl InputState {
     /// Create a new, empty `InputState`.
     pub fn new() -> Self {
         Self {
+            scope: RefCell::new(None),
+            cancelling: Cell::new(false),
+            composition: Cell::new(Composition::Idle),
             mouse: RefCell::new(Mouse {
                 position: None,
                 buttons: HashMap::new(),
@@ -131,6 +187,54 @@ impl InputState {
             text_input_enabled: Cell::new(false),
             navigation_enabled: Cell::new(true),
             text_cursor: Cell::new(None),
+        }
+    }
+
+    /// Exclusive input root, including a retired root that still blocks input.
+    pub fn input_scope(&self) -> Option<WidgetId> {
+        self.scope.borrow().as_ref().map(|scope| scope.root)
+    }
+
+    pub(crate) fn allows(&self, id: WidgetId) -> bool {
+        self.scope
+            .borrow()
+            .as_ref()
+            .is_none_or(|scope| scope.members.contains(&id))
+    }
+
+    pub(crate) fn set_input_scope(
+        &self,
+        dom: &Dom,
+        layout: &LayoutDom,
+        root: Option<WidgetId>,
+    ) -> Result<(), InvalidInputScope> {
+        if root.is_some_and(|id| dom.get(id).is_none()) {
+            return Err(InvalidInputScope);
+        }
+        if self.input_scope() == root {
+            return Ok(());
+        }
+        *self.scope.borrow_mut() = root.map(|id| InputScope::new(dom, id));
+        // Retain a known pointer for the first fresh down without OS movement.
+        let cursor = self
+            .mouse
+            .borrow()
+            .position
+            .map(|p| p + layout.unscaled_viewport().pos());
+        self.cancel(dom, layout);
+        self.mouse_moved(dom, layout, cursor);
+        Ok(())
+    }
+
+    pub(crate) fn sync_scope(&self, dom: &Dom, layout: &LayoutDom) {
+        let mut retired = false;
+        if let Some(scope) = self.scope.borrow_mut().as_mut() {
+            let was_live = !scope.members.is_empty();
+            scope.refresh(dom);
+            retired = was_live && scope.members.is_empty();
+        }
+        if retired {
+            self.cancel(dom, layout);
         }
     }
 
@@ -207,6 +311,9 @@ impl InputState {
 
     /// Set the currently focused widget.
     pub fn set_focus(&self, id: Option<WidgetId>, from_navigation: bool) {
+        if id.is_some_and(|id| self.cancelling.get() || !self.allows(id)) {
+            return;
+        }
         self.focus.set(id);
         self.focus_navigation.set(from_navigation);
     }
@@ -218,7 +325,9 @@ impl InputState {
 
     /// Attempt to navigate in a direction within the UI.
     pub fn navigate(&self, dir: NavDirection) {
-        self.pending_navigation.set(Some(dir));
+        if !self.cancelling.get() {
+            self.pending_navigation.set(Some(dir));
+        }
     }
 
     pub(crate) fn handle_event(
@@ -227,6 +336,11 @@ impl InputState {
         layout: &LayoutDom,
         event: Event,
     ) -> EventResponse {
+        let exclusive = self.input_scope().is_some()
+            && !matches!(
+                &event,
+                Event::ViewportChanged(_) | Event::CancelInput | Event::RequestFocus(_)
+            );
         let res = match event {
             Event::CursorMoved(pos) => {
                 self.mouse_moved(dom, layout, pos);
@@ -255,6 +369,29 @@ impl InputState {
             Event::ModifiersChanged(modifiers) => self.modifiers_changed(modifiers),
             Event::TextInput(c) => self.text_input(dom, layout, c),
             Event::TextPreedit(text, position) => self.text_preedit(dom, layout, text, position),
+            Event::TextCommit(text) => {
+                let owner = self.composition.replace(Composition::Idle);
+                if matches!(owner, Composition::Idle)
+                    || matches!(owner, Composition::Active(id) if self.focus() == Some(id) && self.allows(id))
+                {
+                    let target = self.focus();
+                    if matches!(owner, Composition::Active(_)) {
+                        self.text_preedit(dom, layout, String::new(), None);
+                    }
+                    let mut response = EventResponse::Bubble;
+                    for c in text.chars() {
+                        if self.focus() != target {
+                            break;
+                        }
+                        if self.text_input(dom, layout, c) == EventResponse::Sink {
+                            response = EventResponse::Sink;
+                        }
+                    }
+                    response
+                } else {
+                    EventResponse::Sink
+                }
+            }
             Event::RequestFocus(id) => {
                 self.set_focus(id, false);
                 EventResponse::Bubble
@@ -265,7 +402,11 @@ impl InputState {
         // Any input events can change focus, notify of changes immediately
         self.notify_focus(dom, layout);
 
-        res
+        if exclusive {
+            EventResponse::Sink
+        } else {
+            res
+        }
     }
 
     /// Whether a key is held by the current focus. Platform bridges use this
@@ -278,6 +419,10 @@ impl InputState {
     }
 
     fn cancel(&self, dom: &Dom, layout: &LayoutDom) {
+        self.cancelling.set(true);
+        if matches!(self.composition.get(), Composition::Active(_)) {
+            self.composition.set(Composition::Cancelled);
+        }
         self.keys.borrow_mut().clear();
         self.mouse.borrow_mut().buttons.clear();
         self.modifiers.set(Modifiers::default());
@@ -295,12 +440,25 @@ impl InputState {
         self.mouse_moved(dom, layout, None);
         self.text_input_enabled.set(false);
         self.text_cursor.set(None);
+        self.cancelling.set(false);
     }
 
     fn notify_focus(&self, dom: &Dom, layout: &LayoutDom) {
+        if self.focus.get().is_some_and(|id| !self.allows(id)) {
+            self.set_focus(None, false);
+        }
         let mut current = self.focus.get();
         let last = self.last_focus.get();
         let navigation = self.focus_navigation.get();
+
+        if let Composition::Active(owner) = self.composition.get() {
+            if current != Some(owner) {
+                self.composition.set(Composition::Cancelled);
+                if let Some(mut node) = dom.get_mut(owner) {
+                    self.fire_event(dom, layout, owner, &mut node, &WidgetEvent::InputCancelled);
+                }
+            }
+        }
 
         if current == last {
             return;
@@ -412,7 +570,9 @@ impl InputState {
                 false
             }
         } else {
-            self.keys.borrow_mut().remove(&key);
+            if self.keys.borrow_mut().remove(&key) != Some(self.focus.get()) {
+                return EventResponse::Bubble;
+            }
             false
         };
         let modifiers = modifiers.unwrap_or(self.modifiers.get());
@@ -500,6 +660,13 @@ impl InputState {
         text: String,
         position: Option<(usize, usize)>,
     ) -> EventResponse {
+        if !text.is_empty() {
+            self.composition
+                .set(match self.focus().filter(|id| self.allows(*id)) {
+                    Some(id) => Composition::Active(id),
+                    None => Composition::Cancelled,
+                });
+        }
         if let Some(id) = self.focus() {
             let Some(layout_node) = layout.get(id) else {
                 return EventResponse::Bubble;
@@ -569,7 +736,9 @@ impl InputState {
                     && response == EventResponse::Sink
                     && self.focus().is_none()
                 {
-                    if let Some(target) = pointer_focus_target(dom, id) {
+                    if let Some(target) =
+                        pointer_focus_target(dom, id).filter(|target| self.allows(*target))
+                    {
                         self.set_focus(Some(target), false);
                     }
                 }
@@ -697,6 +866,7 @@ impl InputState {
         if let Some(mut mouse_pos) = mouse.position {
             mouse_pos /= layout.scale_factor();
             hit_test(dom, layout, mouse_pos, &mut intersections.mouse_hit);
+            intersections.mouse_hit.retain(|id| self.allows(*id));
         }
     }
 
@@ -719,6 +889,13 @@ impl InputState {
         node: &mut DomNode,
         event: &WidgetEvent,
     ) -> EventResponse {
+        let lifecycle = matches!(
+            event,
+            WidgetEvent::InputCancelled | WidgetEvent::FocusChanged { focused: false, .. }
+        );
+        if !lifecycle && (self.cancelling.get() || !self.allows(id)) {
+            return EventResponse::Bubble;
+        }
         let context = EventContext {
             dom,
             layout,
