@@ -144,6 +144,10 @@ impl LayoutDom {
     /// This function must only be called from
     /// [`Widget::layout`][crate::widget::Widget::layout] and should only be
     /// called once per widget per layout pass.
+    ///
+    /// # Panics
+    /// Panics if `dom` is not the owner of this layout pass, or `id` does not
+    /// identify a live widget in that DOM.
     pub fn calculate(
         &mut self,
         dom: &Dom,
@@ -152,8 +156,11 @@ impl LayoutDom {
         id: WidgetId,
         constraints: Constraints,
     ) -> Vec2 {
+        self.assert_dom_owner(dom);
+        let dom_node = dom
+            .get(id)
+            .expect("Widget does not belong to the layout DOM");
         dom.enter(id);
-        let dom_node = dom.get(id).unwrap();
 
         let context = LayoutContext {
             dom,
@@ -213,20 +220,36 @@ impl LayoutDom {
     }
 
     /// Enables clipping for the currently active widget.
+    ///
+    /// # Panics
+    /// Panics if `dom` is not the owner of this layout pass.
     pub fn enable_clipping(&mut self, dom: &Dom) {
+        self.assert_dom_owner(dom);
         self.clip_stack.push(dom.current());
     }
 
     /// Put this widget and its children into a new layer.
+    ///
+    /// # Panics
+    /// Panics if `dom` is not the owner of this layout pass.
     pub fn new_layer(&mut self, dom: &Dom) {
+        self.assert_dom_owner(dom);
         self.interest_mouse.push_layer(dom.current());
     }
 
-    /// Set the position of a widget.
+    /// Set the position of a widget. Stale or foreign DOM handles are ignored.
     pub fn set_pos(&mut self, id: WidgetId, pos: Vec2) {
-        if let Some(node) = self.nodes.get_mut(id.index()) {
+        if let Some(node) = self.get_mut(id) {
             node.rect.set_pos(pos);
         }
+    }
+
+    fn assert_dom_owner(&self, dom: &Dom) {
+        assert_eq!(
+            self.owner,
+            Some(dom.root().owner),
+            "Foreign DOM in layout pass"
+        );
     }
 
     fn resolve_positions(&mut self, dom: &Dom) {
@@ -243,6 +266,101 @@ impl LayoutDom {
 
                 queue.extend(node.children.iter().map(|&id| (id, layout_node.rect.pos())));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widget::Widget;
+
+    #[derive(Debug)]
+    struct Leaf;
+
+    impl Widget for Leaf {
+        type Props<'a> = ();
+        type Response = ();
+
+        fn new() -> Self {
+            Self
+        }
+        fn update(&mut self, _: ()) {}
+    }
+
+    fn fixture() -> (Dom, WidgetId, LayoutDom) {
+        let dom = Dom::new();
+        dom.start();
+        let id = dom.do_widget::<Leaf>(()).id;
+        dom.finish();
+        let mut layout = LayoutDom::new();
+        layout.calculate_all(&dom, &InputState::new(), &PaintDom::new());
+        (dom, id, layout)
+    }
+
+    #[test]
+    fn set_pos_rejects_foreign_handles_but_positions_local_widgets() {
+        let (_a, foreign, a_layout) = fixture();
+        let (_b, local, mut b_layout) = fixture();
+        assert_eq!(
+            foreign.index(),
+            local.index(),
+            "exercise matching arena slots"
+        );
+        assert_ne!(foreign.owner, local.owner);
+        let original_a = a_layout.get(foreign).unwrap().rect;
+        let original_b = b_layout.get(local).unwrap().rect;
+
+        b_layout.set_pos(foreign, Vec2::new(12., 34.));
+        assert_eq!(b_layout.get(local).unwrap().rect, original_b);
+        assert_eq!(a_layout.get(foreign).unwrap().rect, original_a);
+
+        let position = Vec2::new(56., 78.);
+        b_layout.set_pos(local, position);
+        assert_eq!(b_layout.get(local).unwrap().rect.pos(), position);
+        assert_eq!(b_layout.get(local).unwrap().rect.size(), original_b.size());
+    }
+
+    #[test]
+    fn foreign_dom_cannot_mutate_layout_pass_state() {
+        let (a, foreign, _) = fixture();
+        let (b, local, mut layout) = fixture();
+        let original = layout.get(local).unwrap().rect;
+        for operation in 0..4 {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
+                    0 => {
+                        layout.calculate(
+                            &a,
+                            &InputState::new(),
+                            &PaintDom::new(),
+                            foreign,
+                            Constraints::none(),
+                        );
+                    }
+                    1 => layout.enable_clipping(&a),
+                    2 => layout.new_layer(&a),
+                    3 => {
+                        layout.calculate(
+                            &b,
+                            &InputState::new(),
+                            &PaintDom::new(),
+                            foreign,
+                            Constraints::none(),
+                        );
+                    }
+                    _ => unreachable!(),
+                }));
+            assert!(result.is_err(), "foreign DOM operation {operation}");
+            assert_eq!(layout.get(local).unwrap().rect, original);
+            assert!(layout.clip_stack.is_empty());
+            assert!(layout.interest_mouse.current_layer_root().is_none());
+            assert_eq!(a.current(), a.root(), "no foreign traversal was entered");
+            assert_eq!(
+                b.current(),
+                b.root(),
+                "invalid handles cannot enter traversal"
+            );
         }
     }
 }

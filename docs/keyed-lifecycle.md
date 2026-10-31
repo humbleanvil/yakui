@@ -130,3 +130,23 @@ changing the immutable shared source revision. Never auto-sync upstream. If
 these semantics require maintaining a broad editor/layout fork, stop for the
 maintainer's toolkit decision. Integration must pin yakui/yakui-wgpu/yakui-winit
 (and their shared core/widgets) to one reviewed immutable studio revision.
+
+## Private source-review correction
+
+The independent review of `f038decb0c087fe42e11edfe8522ce71750f3f71`
+found that `LayoutDom::set_pos` still indexed its arena directly and bypassed
+owner-qualified lookup. It now uses `get_mut`, making a stale/foreign handle
+inert while preserving same-context positioning. The layout-surface audit also
+found that `calculate`, `enable_clipping` and `new_layer` accept a DOM reference:
+they now enforce the current layout-pass owner before touching traversal,
+clipping, layers or node storage. A foreign widget is checked before traversal
+entry. Incorrect layout-pass calls are programmer errors and panic before any
+mutation; `calculate_all` remains the explicit operation that can replace the
+layout's owning DOM. Private removal/position resolution consume only that
+owner's internal traversal. Raw mutable node records remain an escape hatch,
+not a supported cross-context API.
+
+Two real-DOM regressions reproduce the former bypasses and check both foreign
+rejection and valid same-context positioning, including identical arena slots.
+Independent re-review/acceptance and Eonwright integration are still pending;
+the historical CPU evidence remains qualified at its original `f038decb` source.
