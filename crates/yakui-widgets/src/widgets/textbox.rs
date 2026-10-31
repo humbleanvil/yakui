@@ -152,6 +152,23 @@ pub struct TextBoxResponse {
     pub lost_focus: bool,
 }
 
+impl TextBoxWidget {
+    fn clear_preedit(&mut self) {
+        if let Some(cursor) = self.preedit_cursor.take() {
+            let mut editor_ref = self.cosmic_editor.borrow_mut();
+            let editor = editor_ref.as_mut().unwrap();
+            if let Some(end) = self.preedit_cursor_end.take() {
+                if cursor < end {
+                    editor.delete_range(cursor, end);
+                }
+            }
+            editor.set_cursor(cursor);
+            self.preedit_text.clear();
+            self.text_changed_by_cosmic.set(true);
+        }
+    }
+}
+
 impl Widget for TextBoxWidget {
     type Props<'a> = (TextBox, &'a str);
     type Response = TextBoxResponse;
@@ -407,16 +424,21 @@ impl Widget for TextBoxWidget {
     }
 
     fn event(&mut self, ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
+        if matches!(event, WidgetEvent::InputCancelled) {
+            self.drag = DragState::None;
+            self.activated = false;
+            self.clear_preedit();
+            return EventResponse::Bubble;
+        }
+        if matches!(event, WidgetEvent::TextPreedit(text, _) if text.is_empty()) {
+            self.clear_preedit();
+            return EventResponse::Sink;
+        }
         let fonts = ctx.dom.get_global_or_init(Fonts::default);
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
         match event {
-            WidgetEvent::InputCancelled => {
-                self.drag = DragState::None;
-                self.activated = false;
-                EventResponse::Bubble
-            }
             WidgetEvent::FocusChanged { focused, .. } => {
                 self.active = *focused;
                 if !focused {
@@ -823,19 +845,7 @@ impl Widget for TextBoxWidget {
                 EventResponse::Sink
             }
             WidgetEvent::TextPreedit(text, position) => {
-                if text.is_empty() && !self.preedit_text.is_empty() {
-                    self.preedit_text = String::new();
-                    let preedit_cursor = self.preedit_cursor.take().unwrap();
-
-                    if let Some(preedit_cursor_end) = self.preedit_cursor_end.take() {
-                        if preedit_cursor < preedit_cursor_end {
-                            editor.delete_range(preedit_cursor, preedit_cursor_end);
-                        }
-                    }
-                    editor.set_cursor(preedit_cursor);
-
-                    self.text_changed_by_cosmic.set(true);
-                } else if !text.is_empty() && *text != self.preedit_text {
+                if *text != self.preedit_text {
                     if self.preedit_cursor.is_none() {
                         self.preedit_cursor = Some(editor.cursor());
                     }

@@ -103,6 +103,9 @@ pub struct NavigateContext<'dom> {
 impl NavigateContext<'_> {
     /// Query for navigation to the given widget or one of its descendents.
     pub fn try_navigate(&self, widget: WidgetId, dir: NavDirection) -> Option<WidgetId> {
+        if !self.input.allows(widget) || self.dom.get(widget).is_none() {
+            return None;
+        }
         self.dom.enter(widget);
         let node = self.dom.get(widget).unwrap();
 

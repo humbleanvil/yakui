@@ -1,5 +1,6 @@
 //! CPU-only real-widget cost probe. No GPU, virtualization or allocator claims.
 //! Run in release mode; --unkeyed provides a same-source positional control.
+//! --scoped indexes the entire live DOM as a worst-case exclusive input subtree.
 use std::{hint::black_box, time::Instant};
 use yakui::{context, widgets, Constraints, Vec2, Yakui};
 
@@ -36,6 +37,7 @@ fn build(ui: &mut Yakui, order: &[u64], keyed: bool) {
 fn main() {
     eprintln!("compiled manifest: {}", env!("CARGO_MANIFEST_DIR"));
     let keyed = !std::env::args().any(|a| a == "--unkeyed");
+    let scoped = std::env::args().any(|a| a == "--scoped");
     for n in [64, 256, 1024, 4096] {
         for churn in [false, true] {
             let mut ui = Yakui::new();
@@ -64,6 +66,9 @@ fn main() {
                 let b = t.elapsed().as_micros();
                 let t = Instant::now();
                 ui.finish();
+                if scoped && frame == 0 {
+                    ui.set_input_scope(Some(ui.dom().root())).unwrap();
+                }
                 let l = t.elapsed().as_micros();
                 let t = Instant::now();
                 let paint = ui.paint();
@@ -81,9 +86,10 @@ fn main() {
             build(&mut ui, &[], keyed);
             ui.finish();
             let retired = peak_nodes - ui.dom().len();
+            ui.set_input_scope(None).unwrap();
             assert!(ui.dom().len() < 10);
             assert_eq!(ui.dom().len(), ui.layout_dom().len());
-            println!("{{\"n\":{n},\"keyed\":{keyed},\"churn\":{churn},\"samples\":{},\"build_us_p50_p95_max\":{},\"finish_layout_us_p50_p95_max\":{},\"cpu_paint_us_p50_p95_max\":{},\"peak_nodes\":{peak_nodes},\"retired_nodes\":{retired},\"final_nodes\":{},\"peak_cpu_texture_bytes\":{peak_texture},\"widget_id_bytes\":{},\"dom_node_record_bytes\":{}}}",builds.len(),stats(&mut builds),stats(&mut layouts),stats(&mut paints),ui.dom().len(),std::mem::size_of::<yakui::WidgetId>(),std::mem::size_of::<yakui::dom::DomNode>());
+            println!("{{\"n\":{n},\"keyed\":{keyed},\"scoped\":{scoped},\"churn\":{churn},\"samples\":{},\"build_us_p50_p95_max\":{},\"finish_layout_us_p50_p95_max\":{},\"cpu_paint_us_p50_p95_max\":{},\"peak_nodes\":{peak_nodes},\"retired_nodes\":{retired},\"final_nodes\":{},\"peak_cpu_texture_bytes\":{peak_texture},\"widget_id_bytes\":{},\"dom_node_record_bytes\":{}}}",builds.len(),stats(&mut builds),stats(&mut layouts),stats(&mut paints),ui.dom().len(),std::mem::size_of::<yakui::WidgetId>(),std::mem::size_of::<yakui::dom::DomNode>());
         }
     }
 }

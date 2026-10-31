@@ -46,10 +46,11 @@ pub(crate) fn navigate(
 ) -> Option<WidgetId> {
     let ctx = NavigateContext { dom, layout, input };
     let mut current = input.focus();
+    let root = input.input_scope().unwrap_or_else(|| dom.root());
 
     // allow sequential navigation from the root if nothing is focused
     if current.is_none() && matches!(dir, NavDirection::Next | NavDirection::Previous) {
-        return ctx.try_navigate(dom.root(), dir);
+        return ctx.try_navigate(root, dir);
     }
 
     while let Some(id) = current {
@@ -57,6 +58,10 @@ pub(crate) fn navigate(
 
         if let Some(new_id) = ctx.try_navigate(id, dir) {
             return Some(new_id);
+        }
+
+        if id == root {
+            break;
         }
 
         current = node.parent;

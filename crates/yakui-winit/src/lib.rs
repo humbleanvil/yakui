@@ -111,7 +111,7 @@ impl YakuiWinit {
                     WinitMouseButton::Left => MouseButton::One,
                     WinitMouseButton::Right => MouseButton::Two,
                     WinitMouseButton::Middle => MouseButton::Three,
-                    _ => return false,
+                    _ => return state.input_scope().is_some(),
                 };
 
                 let down = match button_state {
@@ -149,7 +149,7 @@ impl YakuiWinit {
                 // A repeat after focus loss has no live original press. Drop
                 // both its key and text, while accepting the first fresh down.
                 if event.repeat && key.is_none_or(|key| !state.key_held(key)) {
-                    return false;
+                    return state.input_scope().is_some();
                 }
                 if event.state == ElementState::Pressed {
                     if let Some(text) = event.text.as_ref() {
@@ -177,7 +177,7 @@ impl YakuiWinit {
                         })
                     }
                 } else {
-                    false
+                    state.input_scope().is_some()
                 }
             }
 
@@ -187,9 +187,7 @@ impl YakuiWinit {
             }
 
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
-                for c in text.chars() {
-                    state.handle_event(Event::TextInput(c));
-                }
+                state.handle_event(Event::TextCommit(text.clone()));
                 true
             }
             _ => false,
