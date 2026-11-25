@@ -10,8 +10,11 @@ CI is part of this work.
 
 Original source: `SecondHalfGames/yakui@056de0fdb1cfa350a745698fb22c954e6768af33`.
 Studio baseline: `humbleanvil/yakui:eonwright@d5d42de4c3427516b0483bd99edf4b958ae0430f`.
-MIT and Apache-2.0 licenses and original history remain intact. This branch adds
-no dependencies and keeps all Yakui crates in this one workspace/source.
+MIT and Apache-2.0 licenses and original history remain intact. This branch
+keeps all Yakui crates in this one workspace/source. Its SE-424 maintenance
+patch replaces `anymap` with per-DOM standard-library typed storage and replaces
+the unmaintained `paste` macro dependency with pinned `pastey`; it preserves
+the existing widget macro re-export path and does not change font/text shaping.
 
 Positional sibling matching transfers button presses, editor focus/cursors and
 scroll offsets to a different semantic row after reorder. UI-03 cancellation

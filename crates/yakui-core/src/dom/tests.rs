@@ -178,3 +178,43 @@ fn contexts_reject_foreign_handles_including_root() {
     assert!(a.get_mut(y.id).is_none());
     assert!(a.get(b.root()).is_none());
 }
+
+#[test]
+fn dom_globals_are_lazy_type_keyed_and_reused() {
+    let dom = Dom::new();
+    let calls = std::cell::Cell::new(0);
+
+    assert_eq!(
+        dom.get_global_or_init(|| {
+            calls.set(calls.get() + 1);
+            17_u32
+        }),
+        17
+    );
+    assert_eq!(
+        dom.get_global_or_init(|| {
+            calls.set(calls.get() + 1);
+            99_u32
+        }),
+        17
+    );
+    assert_eq!(dom.get_global_or_init(|| 17_u64), 17_u64);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn dom_globals_are_independent_and_live_with_dom_clones() {
+    let first = Dom::new();
+    let first_clone = first.clone();
+    let second = Dom::new();
+    let first_global = first.get_global_or_init(|| std::rc::Rc::new(()));
+    let weak = std::rc::Rc::downgrade(&first_global);
+    let second_global = second.get_global_or_init(|| std::rc::Rc::new(()));
+
+    assert!(!std::rc::Rc::ptr_eq(&first_global, &second_global));
+    drop(first_global);
+    drop(first);
+    assert!(weak.upgrade().is_some());
+    drop(first_clone);
+    assert!(weak.upgrade().is_none());
+}
