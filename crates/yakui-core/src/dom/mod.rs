@@ -6,7 +6,7 @@ mod dummy;
 mod dynamic_scope;
 mod root;
 
-use std::any::{type_name, TypeId};
+use std::any::{type_name, Any, TypeId};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::mem::replace;
@@ -14,7 +14,6 @@ use std::panic::Location;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anymap::AnyMap;
 use thunderdome::Arena;
 
 use crate::id::WidgetId;
@@ -36,7 +35,7 @@ struct DomInner {
     removed_nodes: RefCell<Vec<WidgetId>>,
     root: WidgetId,
     builds: RefCell<Vec<ChildBuild>>,
-    globals: RefCell<AnyMap>,
+    globals: RefCell<HashMap<TypeId, Box<dyn Any>>>,
     dynamic_scope: DynamicScope,
 }
 
@@ -188,7 +187,12 @@ impl Dom {
         F: FnOnce() -> T,
     {
         let mut globals = self.inner.globals.borrow_mut();
-        globals.entry::<T>().or_insert_with(init).clone()
+        globals
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(init()))
+            .downcast_ref::<T>()
+            .expect("DOM global TypeId must match its stored value")
+            .clone()
     }
 
     /// Convenience method for calling [`Dom::begin_widget`] immediately
@@ -422,7 +426,7 @@ impl DomInner {
         });
 
         Self {
-            globals: RefCell::new(AnyMap::new()),
+            globals: RefCell::new(HashMap::new()),
             nodes: RefCell::new(nodes),
             removed_nodes: RefCell::new(Vec::new()),
             stack: RefCell::new(Vec::new()),

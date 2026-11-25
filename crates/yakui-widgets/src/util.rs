@@ -90,6 +90,6 @@ macro_rules! auto_builders {
 }
 
 #[doc(hidden)]
-pub use paste;
+pub use pastey as paste;
 
 pub use auto_builders;
