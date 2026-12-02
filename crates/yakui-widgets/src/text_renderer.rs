@@ -486,6 +486,40 @@ mod tests {
         }
     }
 
+    fn shaped_glyphs() -> (
+        cosmic_text::FontSystem,
+        cosmic_text::LayoutGlyph,
+        cosmic_text::LayoutGlyph,
+    ) {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(include_bytes!("../assets/Roboto-Regular.ttf").to_vec());
+        let mut font_system =
+            cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
+        let mut buffer =
+            cosmic_text::Buffer::new(&mut font_system, cosmic_text::Metrics::new(16.0, 20.0));
+        buffer.set_size(None, None);
+
+        let mut shape = |text: &str| {
+            buffer.set_text(
+                text,
+                &cosmic_text::Attrs::new(),
+                cosmic_text::Shaping::Advanced,
+                None,
+            );
+            buffer.shape_until_scroll(&mut font_system, false);
+            buffer
+                .layout_runs()
+                .next()
+                .and_then(|run| run.glyphs.first())
+                .expect("test string shapes to one glyph")
+                .clone()
+        };
+
+        let blank = shape(" ");
+        let ink = shape("A");
+        (font_system, blank, ink)
+    }
+
     #[test]
     fn small_budget_reports_capacity_without_overwriting_cached_pixels() {
         let mut paint = paint(4);
@@ -676,6 +710,75 @@ mod tests {
         assert!(!has_ink(&blank));
         let ink = image(cosmic_text::SwashContent::Mask, 1, 1, vec![1]);
         assert!(has_ink(&ink));
+    }
+
+    #[test]
+    fn real_cache_path_memoizes_blank_glyph_bounds_metadata_and_recovers_next_frame() {
+        let mut paint = paint(PAGE_SIZE);
+        let (mut font_system, blank, ink) = shaped_glyphs();
+        let mut state = InnerTextState {
+            atlas: TextAtlas::with_budget(MAX_ATLAS_BYTES, 1),
+            frame_id: Some(paint.frame_id()),
+            rollover_pending: false,
+            texture_limit: Some(PAGE_SIZE),
+            diagnosed: HashSet::new(),
+        };
+        let blank_key = blank.physical((0.0, 0.0), 1.0).cache_key;
+        let ink_key = ink.physical((0.0, 0.0), 1.0).cache_key;
+
+        assert!(state
+            .get_glyph_render(&mut paint, &mut font_system, &blank)
+            .unwrap()
+            .is_none());
+        assert!(matches!(state.atlas.glyphs.get(&blank_key), Some(None)));
+        assert!(state
+            .get_glyph_render(&mut paint, &mut font_system, &blank)
+            .unwrap()
+            .is_none());
+        assert_eq!(state.atlas.glyphs.len(), 1);
+        assert_eq!(state.atlas.bytes_remaining, MAX_ATLAS_BYTES);
+
+        assert!(matches!(
+            state.get_glyph_render(&mut paint, &mut font_system, &ink),
+            Err(AtlasError::MetadataCapacity)
+        ));
+        assert!(state.rollover_pending);
+        assert!(!state.atlas.glyphs.contains_key(&ink_key));
+        assert!(state.atlas.mask_atlas.pages.is_empty());
+        assert_eq!(state.atlas.bytes_remaining, MAX_ATLAS_BYTES);
+
+        paint.start();
+        let render = state
+            .get_glyph_render(&mut paint, &mut font_system, &ink)
+            .unwrap()
+            .expect("ink glyph fits after the bounded cache rolls over");
+        assert_eq!(state.atlas.glyphs.len(), 1);
+        assert!(state.atlas.glyphs.contains_key(&ink_key));
+        assert_eq!(state.atlas.pages_remaining, MAX_ATLAS_PAGES - 1);
+        assert_eq!(
+            state.atlas.bytes_remaining,
+            MAX_ATLAS_BYTES - (PAGE_SIZE as usize * PAGE_SIZE as usize)
+        );
+
+        let expected = state
+            .atlas
+            .swash
+            .get_image_uncached(&mut font_system, ink_key)
+            .expect("ink glyph has a raster image");
+        let texture = paint.textures();
+        let texture = texture.get(render.texture).unwrap();
+        let texture_width = texture.size().x as usize;
+        let rect_pos = render.rect.pos();
+        let rect_size = render.rect.size();
+        let pixels = texture.data();
+        for row in 0..rect_size.y as usize {
+            let actual_start = (rect_pos.y as usize + row) * texture_width + rect_pos.x as usize;
+            let expected_start = row * rect_size.x as usize;
+            assert_eq!(
+                &pixels[actual_start..actual_start + rect_size.x as usize],
+                &expected.data[expected_start..expected_start + rect_size.x as usize]
+            );
+        }
     }
 
     #[test]
