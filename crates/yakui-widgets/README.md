@@ -26,6 +26,10 @@ and snapshots this machine's font set when the configuration is built.
 Unsupported `.notdef` glyphs and an empty installed font set use the existing
 paint refusal result. Blank and default-ignorable text remains a successful
 zero-ink result. Call `Fonts::generation(dom)` for read-only diagnostics.
+`Fonts::shape_text(dom, text, key, metrics, width)` returns an owned shaped
+buffer for the active set, or `None` when it has no faces. Shaping never
+activates a staged replacement. Font IDs in the buffer are generation-local;
+compare them only with IDs from the same `Fonts::generation(dom)` value.
 
 The built-in test face is `assets/Roboto-Regular.ttf`, under its adjacent
 `Roboto-Regular-LICENSE.txt` (Apache License 2.0). The example-only Hack face
@@ -34,7 +38,6 @@ notice preserves the Hack MIT terms and the bundled Bitstream Vera and DejaVu
 provenance. These Latin faces cover deterministic metrics and masks; they do not
 claim general complex-script or RTL support. Cosmic Text 0.19 owns shaping and
 fallback selection.
-
 
 `assets/test-fonts/SE564ArabicFixture-Regular.ttf` is a 12,604-byte SIL OFL
 1.1 subset derived from the published Cosmic Text 0.19.0 Noto Sans Arabic

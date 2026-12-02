@@ -21,7 +21,7 @@ struct FontsHandle {
 #[derive(Clone)]
 pub struct FontConfiguration {
     locale: String,
-    sources: Vec<(Arc<[u8]>, FontAttributes)>,
+    sources: Vec<(Arc<Vec<u8>>, FontAttributes)>,
     load_system_fonts: bool,
     aliases: FamilyAliases,
     fallback: FontFallback,
@@ -135,7 +135,7 @@ impl FontConfiguration {
                 .map_err(|error| FontConfigurationError::InvalidFontSource(error.to_string()))?,
             cosmic_text::fontdb::Source::SharedFile(_, data) => data.as_ref().as_ref().to_vec(),
         };
-        self.sources.push((Arc::from(bytes), attributes));
+        self.sources.push((Arc::new(bytes), attributes));
         Ok(self)
     }
 
@@ -201,7 +201,6 @@ impl FontConfiguration {
             }
         }
         for (bytes, attributes) in self.sources {
-            let bytes = Arc::new(bytes.to_vec());
             let source: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes;
             let ids = database.load_font_source(cosmic_text::fontdb::Source::Binary(source));
             if ids.is_empty() {
@@ -269,13 +268,14 @@ impl FontConfiguration {
 
 impl Default for FontConfiguration {
     fn default() -> Self {
-        let mut config = Self::new("en-US");
+        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
+        let mut config = Self::new(locale);
         #[cfg(feature = "default-fonts")]
         {
             static DEFAULT_BYTES: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
             config
                 .sources
-                .push((Arc::from(DEFAULT_BYTES), FontAttributes::default()));
+                .push((Arc::new(DEFAULT_BYTES.to_vec()), FontAttributes::default()));
             config.aliases.sans_serif = Some("Roboto".into());
         }
         config
@@ -605,6 +605,32 @@ impl Fonts {
     /// Returns the number of loaded faces in the active set.
     pub fn face_count(dom: &Dom) -> usize {
         Self::with_active(dom, |fonts| fonts.face_count)
+    }
+
+    /// Shapes text against this DOM's currently active font set.
+    ///
+    /// The returned buffer owns its layout. Its font IDs belong to the active
+    /// generation and must not be compared with IDs from a later generation.
+    /// Returns `None` when the active set has no faces. A staged replacement
+    /// does not become active as a side effect of shaping.
+    pub fn shape_text(
+        dom: &Dom,
+        text: &str,
+        key: &FontKey,
+        metrics: cosmic_text::Metrics,
+        width: f32,
+    ) -> Option<cosmic_text::Buffer> {
+        Self::with_active(dom, |fonts| {
+            if fonts.face_count == 0 {
+                return None;
+            }
+            let attrs = fonts.font_selection.get_cosmic_attrs(key);
+            let mut buffer = cosmic_text::Buffer::new(&mut fonts.font_system, metrics);
+            buffer.set_size(Some(width), None);
+            buffer.set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut fonts.font_system, false);
+            Some(buffer)
+        })
     }
 
     pub(crate) fn with_active<T>(dom: &Dom, f: impl FnOnce(&mut FontsInner) -> T) -> T {
@@ -977,6 +1003,36 @@ mod tests {
         Fonts::install(ui.dom(), FontConfiguration::new("en-US")).unwrap();
         assert!(frame(&mut ui, "AV").is_empty());
         assert_eq!(Fonts::generation(ui.dom()), 2);
+    }
+
+    #[test]
+    fn public_shaping_uses_only_the_active_set() {
+        let mut ui = Yakui::new();
+        let style = TextStyle::label();
+        let shape = |ui: &Yakui| {
+            Fonts::shape_text(
+                ui.dom(),
+                "office",
+                &style.font,
+                style.to_metrics(1.0),
+                300.0,
+            )
+        };
+
+        let first = shape(&ui).expect("default configuration has a face");
+        assert!(first.layout_runs().any(|run| !run.glyphs.is_empty()));
+        let generation = Fonts::generation(ui.dom());
+
+        Fonts::install(ui.dom(), FontConfiguration::new("en-US")).unwrap();
+        assert_eq!(Fonts::generation(ui.dom()), generation);
+        assert!(
+            shape(&ui).is_some(),
+            "shaping does not activate staged fonts"
+        );
+
+        frame(&mut ui, "office");
+        assert_eq!(Fonts::generation(ui.dom()), generation + 1);
+        assert!(shape(&ui).is_none(), "the active empty set cannot shape");
     }
 
     #[test]
