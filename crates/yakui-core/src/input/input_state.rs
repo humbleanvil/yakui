@@ -163,6 +163,14 @@ impl ButtonState {
 }
 
 impl InputState {
+    /// Retire a composition if it is currently owned by this widget.
+    #[doc(hidden)]
+    pub fn retire_composition(&self, owner: WidgetId) {
+        if matches!(self.composition.get(), Composition::Active(id) if id == owner) {
+            self.composition.set(Composition::Cancelled);
+        }
+    }
+
     /// Create a new, empty `InputState`.
     pub fn new() -> Self {
         Self {
