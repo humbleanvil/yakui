@@ -86,6 +86,7 @@ impl FontFallback {
 pub enum FontConfigurationError {
     MissingFamily(String),
     InvalidFontSource(String),
+    AmbiguousFace(String),
 }
 
 impl std::fmt::Display for FontConfigurationError {
@@ -93,6 +94,10 @@ impl std::fmt::Display for FontConfigurationError {
         match self {
             Self::MissingFamily(name) => write!(f, "font family {name:?} is not present"),
             Self::InvalidFontSource(reason) => write!(f, "font source is invalid: {reason}"),
+            Self::AmbiguousFace(name) => write!(
+                f,
+                "font configuration contains multiple faces matching {name:?}"
+            ),
         }
     }
 }
@@ -192,31 +197,51 @@ impl FontConfiguration {
 
     fn build(self) -> Result<FontsInner, FontConfigurationError> {
         let configuration = self.clone();
-        let mut database = cosmic_text::fontdb::Database::new();
-        clear_family(&mut database);
-        if self.load_system_fonts {
-            load_system_font_snapshots(&mut database);
-        }
-
-        let mut selection = FontSelection::new();
-        if self.load_system_fonts {
-            for face in database.faces() {
-                selection.insert_cosmic_attrs(&database, face, &FontAttributes::default());
-            }
-        }
-        for (bytes, attributes) in self.sources {
-            let source: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes;
-            let ids = database.load_font_source(cosmic_text::fontdb::Source::Binary(source));
+        let mut explicit_database = cosmic_text::fontdb::Database::new();
+        clear_family(&mut explicit_database);
+        let mut explicit_attributes = HashMap::new();
+        for (bytes, attributes) in &configuration.sources {
+            let source: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
+            let ids =
+                explicit_database.load_font_source(cosmic_text::fontdb::Source::Binary(source));
             if ids.is_empty() {
                 return Err(FontConfigurationError::InvalidFontSource(
                     "font parser found no faces".to_owned(),
                 ));
             }
             for id in ids {
-                if let Some(face) = database.face(id) {
-                    selection.insert_cosmic_attrs(&database, face, &attributes);
-                }
+                explicit_attributes.insert(id, attributes.clone());
             }
+        }
+        validate_explicit_faces(&explicit_database)?;
+
+        let mut database = cosmic_text::fontdb::Database::new();
+        clear_family(&mut database);
+        if configuration.load_system_fonts {
+            load_system_font_snapshots(&mut database, &explicit_database);
+        }
+        let mut final_explicit_attributes = HashMap::new();
+        for (bytes, attributes) in &configuration.sources {
+            let source: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
+            let ids = database.load_font_source(cosmic_text::fontdb::Source::Binary(source));
+            for id in ids {
+                final_explicit_attributes.insert(id, attributes.clone());
+            }
+        }
+
+        let source_faces = database.faces().cloned().collect::<Vec<_>>();
+        let (source_faces, face_selectors, final_explicit_attributes) =
+            add_face_selectors(&mut database, &source_faces, final_explicit_attributes);
+        let mut selection = FontSelection::new();
+        for face in &source_faces {
+            let attributes = final_explicit_attributes
+                .get(&face.id)
+                .cloned()
+                .unwrap_or_default();
+            let Some(selector) = face_selectors.get(&face.id) else {
+                continue;
+            };
+            selection.insert_cosmic_attrs(&database, face, &attributes, selector);
         }
         let database_families = database
             .faces()
@@ -293,7 +318,7 @@ impl FontConfiguration {
                 database.set_monospace_family(family);
             }
         }
-        let face_count = database.faces().count();
+        let face_count = source_faces.len();
 
         let font_system = cosmic_text::FontSystem::new_with_locale_and_db_and_fallback(
             self.locale,
@@ -386,6 +411,8 @@ struct FontFaceSelection {
     style: FontStyle,
     weight: FontWeight,
     variable_weight: Option<VariableWeightRange>,
+    database_family: String,
+    selector_family: String,
     cosmic_attrs: cosmic_text::AttrsOwned,
 }
 
@@ -445,6 +472,7 @@ impl FontSelection {
         database: &cosmic_text::fontdb::Database,
         face: &cosmic_text::fontdb::FaceInfo,
         font_attrs: &FontAttributes,
+        selector_family: &str,
     ) {
         let Some(database_family) = face.families.first().map(|family| family.0.clone()) else {
             return;
@@ -470,9 +498,9 @@ impl FontSelection {
             style: face.style,
             weight: face.weight,
 
-            // Selection aliases name the face in our Yakui map. Cosmic Text
-            // must still match the actual family registered in its database.
-            family_owned: cosmic_text::FamilyOwned::Name(database_family.into()),
+            // Public attrs keep the real family. Retained internal shaping uses
+            // the private selector associated with this exact face.
+            family_owned: cosmic_text::FamilyOwned::Name(database_family.clone().into()),
             letter_spacing_opt: font_attrs.letter_spacing.map(cosmic_text::LetterSpacing),
             font_features,
 
@@ -509,6 +537,8 @@ impl FontSelection {
                     })
                 })
                 .flatten(),
+            database_family,
+            selector_family: selector_family.to_owned(),
             cosmic_attrs: attrs,
         };
         self.insert_face(family_name, selected_face);
@@ -569,15 +599,24 @@ impl FontSelection {
     fn registered_family(&self, family_name: &str) -> Option<String> {
         let family = self.font_keys.get_key_value(family_name)?.0;
         let face = self.font_keys.get(family)?.first()?;
-        match face.cosmic_attrs.as_attrs().family {
-            cosmic_text::Family::Name(family) => Some(family.to_owned()),
-            _ => None,
-        }
+        Some(face.database_family.clone())
     }
 
     /// Resolves generic and unavailable named families to the first registered
     /// family when the requested family has no installed face.
     pub fn get_cosmic_attrs(&self, font_key: &FontKey) -> cosmic_text::Attrs<'_> {
+        self.get_cosmic_attrs_inner(font_key, false)
+    }
+
+    pub(crate) fn get_cosmic_attrs_for_system(&self, font_key: &FontKey) -> cosmic_text::Attrs<'_> {
+        self.get_cosmic_attrs_inner(font_key, true)
+    }
+
+    fn get_cosmic_attrs_inner(
+        &self,
+        font_key: &FontKey,
+        use_private_selector: bool,
+    ) -> cosmic_text::Attrs<'_> {
         let family_name = self.resolve_family_name(&font_key.family);
         let requested = FontKey {
             family: FontFamily::Name(family_name.clone()),
@@ -616,7 +655,12 @@ impl FontSelection {
         selected
             .map(|(_, selected_face)| {
                 let weight = selected_face.effective_weight(font_key.weight);
-                selected_face.cosmic_attrs.as_attrs().weight(weight.into())
+                let attrs = selected_face.cosmic_attrs.as_attrs().weight(weight.into());
+                if use_private_selector {
+                    attrs.family(cosmic_text::Family::Name(&selected_face.selector_family))
+                } else {
+                    attrs
+                }
             })
             .unwrap_or_else(|| {
                 log::warn!(
@@ -726,23 +770,26 @@ impl Fonts {
         Ok(())
     }
 
-    /// Returns the currently active resource generation for this DOM. A staged
-    /// replacement does not change this value until the next widget build.
+    /// Returns the generation visible to the current widget build, or the
+    /// active generation during input, paint, and outside a build.
     pub fn generation(dom: &Dom) -> u64 {
-        Self::with_active(dom, |fonts| fonts.generation)
+        Self::with_current(dom, |fonts| fonts.generation)
     }
 
-    /// Returns the number of loaded faces in the active set.
+    /// Returns the number of loaded faces in the generation visible to the
+    /// current widget build, or the active generation outside a build.
     pub fn face_count(dom: &Dom) -> usize {
-        Self::with_active(dom, |fonts| fonts.face_count)
+        Self::with_current(dom, |fonts| fonts.face_count)
     }
 
-    /// Shapes text against this DOM's currently active font set.
+    /// Shapes text against the generation visible to this DOM's current widget
+    /// build, or the active generation outside a widget build.
     ///
-    /// The returned buffer owns its layout. Its font IDs belong to the active
+    /// The returned buffer owns its layout. Its font IDs belong to the visible
     /// generation and must not be compared with IDs from a later generation.
-    /// Returns `None` when the active set has no faces. A staged replacement
-    /// does not become active as a side effect of shaping.
+    /// Returns `None` when the visible set has no faces. The first font read in
+    /// an eligible widget build activates its staged replacement; input and
+    /// paint continue to use the active set.
     pub fn shape_text(
         dom: &Dom,
         text: &str,
@@ -750,11 +797,11 @@ impl Fonts {
         metrics: cosmic_text::Metrics,
         width: f32,
     ) -> Option<cosmic_text::Buffer> {
-        Self::with_active(dom, |fonts| {
+        Self::with_current(dom, |fonts| {
             if fonts.face_count == 0 {
                 return None;
             }
-            let attrs = fonts.font_selection.get_cosmic_attrs(key);
+            let attrs = fonts.font_selection.get_cosmic_attrs_for_system(key);
             let mut buffer = cosmic_text::Buffer::new_empty(metrics);
             buffer.set_size(Some(width), None);
             buffer.set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
@@ -767,6 +814,14 @@ impl Fonts {
         let fonts = dom.get_global_or_init(Fonts::new_handle);
         let mut state = fonts.inner.borrow_mut();
         f(&mut state.active)
+    }
+
+    fn with_current<T>(dom: &Dom, f: impl FnOnce(&mut FontsInner) -> T) -> T {
+        if dom.is_building() {
+            Self::with_build(dom, f)
+        } else {
+            Self::with_active(dom, f)
+        }
     }
 
     pub(crate) fn with_build<T>(dom: &Dom, f: impl FnOnce(&mut FontsInner) -> T) -> T {
@@ -930,7 +985,75 @@ fn clear_family(database: &mut cosmic_text::fontdb::Database) {
     database.set_monospace_family("");
 }
 
-fn load_system_font_snapshots(database: &mut cosmic_text::fontdb::Database) {
+fn add_face_selectors(
+    database: &mut cosmic_text::fontdb::Database,
+    faces: &[cosmic_text::fontdb::FaceInfo],
+    mut attributes: HashMap<cosmic_text::fontdb::ID, FontAttributes>,
+) -> (
+    Vec<cosmic_text::fontdb::FaceInfo>,
+    HashMap<cosmic_text::fontdb::ID, String>,
+    HashMap<cosmic_text::fontdb::ID, FontAttributes>,
+) {
+    let mut families = database
+        .faces()
+        .flat_map(|face| face.families.iter().map(|(family, _)| family.clone()))
+        .collect::<HashSet<_>>();
+    let mut selectors = HashMap::new();
+    let mut selected_faces = Vec::new();
+    let mut selected_attributes = HashMap::new();
+    let mut next = 0usize;
+    for face in faces {
+        let Some((_, language)) = face.families.first() else {
+            continue;
+        };
+        let selector = loop {
+            let candidate = format!("\u{e000}yakui-face-{next}");
+            next += 1;
+            if families.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        let mut private_face = face.clone();
+        private_face.id = cosmic_text::fontdb::ID::dummy();
+        private_face.families.push((selector.clone(), *language));
+        let face_attributes = attributes.remove(&face.id);
+        database.remove_face(face.id);
+        let id = database.push_face_info(private_face);
+        let selected = database
+            .face(id)
+            .expect("the pushed font face remains in the database")
+            .clone();
+        if let Some(face_attributes) = face_attributes {
+            selected_attributes.insert(id, face_attributes);
+        }
+        selectors.insert(id, selector);
+        selected_faces.push(selected);
+    }
+    (selected_faces, selectors, selected_attributes)
+}
+
+fn validate_explicit_faces(
+    database: &cosmic_text::fontdb::Database,
+) -> Result<(), FontConfigurationError> {
+    let faces = database.faces().collect::<Vec<_>>();
+    for (index, left) in faces.iter().enumerate() {
+        for right in faces.iter().skip(index + 1) {
+            if same_fontdb_match(left, right) {
+                let name = left
+                    .families
+                    .first()
+                    .map_or_else(|| "<unnamed>".to_owned(), |family| family.0.clone());
+                return Err(FontConfigurationError::AmbiguousFace(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_system_font_snapshots(
+    database: &mut cosmic_text::fontdb::Database,
+    explicit_database: &cosmic_text::fontdb::Database,
+) {
     let mut system_database = cosmic_text::fontdb::Database::new();
     system_database.load_system_fonts();
 
@@ -961,6 +1084,40 @@ fn load_system_font_snapshots(database: &mut cosmic_text::fontdb::Database) {
         let source: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes;
         database.load_font_source(cosmic_text::fontdb::Source::Binary(source));
     }
+
+    let explicit_faces = explicit_database.faces().collect::<Vec<_>>();
+    let mut retained = Vec::new();
+    let mut remove_ids = Vec::new();
+    for face in database.faces() {
+        let shadowed_by_explicit = explicit_faces
+            .iter()
+            .any(|explicit| same_fontdb_match(face, explicit));
+        if shadowed_by_explicit || retained.iter().any(|kept| same_fontdb_match(kept, face)) {
+            remove_ids.push(face.id);
+        } else {
+            retained.push(face.clone());
+        }
+    }
+    // fontdb stores faces in a slot map, so removing one does not renumber the
+    // other IDs retained by the database.
+    for id in remove_ids {
+        database.remove_face(id);
+    }
+}
+
+fn same_fontdb_match(
+    left: &cosmic_text::fontdb::FaceInfo,
+    right: &cosmic_text::fontdb::FaceInfo,
+) -> bool {
+    left.style == right.style
+        && left.stretch == right.stretch
+        && left.weight == right.weight
+        && left.families.iter().any(|left_family| {
+            right
+                .families
+                .iter()
+                .any(|right_family| left_family.0 == right_family.0)
+        })
 }
 
 #[cfg(test)]
@@ -983,6 +1140,8 @@ mod tests {
             stretch: FontWidth::Normal,
             style: FontStyle::Normal,
             variable_weight: None,
+            database_family: "Test".to_owned(),
+            selector_family: "Test".to_owned(),
             cosmic_attrs: cosmic_text::AttrsOwned::new(&cosmic_text::Attrs::new()),
         };
         assert_eq!(
@@ -998,6 +1157,8 @@ mod tests {
                 min: 100.0,
                 max: 900.0,
             }),
+            database_family: "Test".to_owned(),
+            selector_family: "Test".to_owned(),
             cosmic_attrs: cosmic_text::AttrsOwned::new(&cosmic_text::Attrs::new()),
         };
         assert_eq!(
@@ -1021,6 +1182,8 @@ mod tests {
             style: FontStyle::Normal,
             weight: FontWeight::NORMAL,
             variable_weight,
+            database_family: family.to_owned(),
+            selector_family: family.to_owned(),
             cosmic_attrs: cosmic_text::AttrsOwned::new(
                 &cosmic_text::Attrs::new().family(cosmic_text::Family::Name(family)),
             ),
@@ -1145,6 +1308,25 @@ mod tests {
         (result, frame_snapshot(ui))
     }
 
+    fn paired_frame(ui: &mut Yakui, text: &str) -> Vec<DrawSnapshot> {
+        ui.set_paint_limit(yakui_core::paint::PaintLimits {
+            max_texture_size_1d: 256,
+            max_texture_size_2d: 256,
+            max_texture_size_3d: 256,
+        });
+        let style = TextStyle::label();
+        ui.start();
+        crate::column(|| {
+            RenderText::new().show(text, &style);
+            crate::widgets::TextBox::new()
+                .style(style.clone())
+                .show(text);
+        });
+        ui.finish();
+        ui.paint();
+        frame_snapshot(ui)
+    }
+
     #[test]
     fn installation_is_atomic_staged_and_reuses_equivalent_generation() {
         let mut ui = Yakui::new();
@@ -1232,6 +1414,267 @@ mod tests {
         frame(&mut ui, "office");
         assert_eq!(Fonts::generation(ui.dom()), generation + 1);
         assert!(shape(&ui).is_none(), "the active empty set cannot shape");
+    }
+
+    #[test]
+    fn public_reads_and_retained_widgets_share_the_generation_at_build_start() {
+        let style = TextStyle::label();
+        let mut ui = Yakui::new();
+        paired_frame(&mut ui, "AV");
+        let old_frame = frame_snapshot(&ui);
+        let old_generation = Fonts::generation(ui.dom());
+
+        Fonts::install(ui.dom(), hack_configuration()).unwrap();
+        ui.paint();
+        assert_eq!(frame_snapshot(&ui), old_frame, "paint retains generation A");
+        assert_eq!(Fonts::generation(ui.dom()), old_generation);
+        ui.handle_event(yakui_core::event::Event::CursorMoved(Some(Vec2::ZERO)));
+        assert_eq!(Fonts::generation(ui.dom()), old_generation);
+
+        ui.start();
+        assert_eq!(Fonts::generation(ui.dom()), old_generation + 1);
+        assert_eq!(Fonts::face_count(ui.dom()), 1);
+        let measured =
+            Fonts::shape_text(ui.dom(), "AV", &style.font, style.to_metrics(1.0), 300.0).unwrap();
+        let repeated =
+            Fonts::shape_text(ui.dom(), "AV", &style.font, style.to_metrics(1.0), 300.0).unwrap();
+        let measured_advances = advances(&measured);
+        assert_eq!(measured_advances, advances(&repeated));
+        crate::column(|| {
+            RenderText::new().show("AV", &style);
+            crate::widgets::TextBox::new()
+                .style(style.clone())
+                .show("AV");
+        });
+        ui.finish();
+        ui.paint();
+        let actual_frame = frame_snapshot(&ui);
+
+        let mut reference = Yakui::new();
+        reference.set_paint_limit(yakui_core::paint::PaintLimits {
+            max_texture_size_1d: 256,
+            max_texture_size_2d: 256,
+            max_texture_size_3d: 256,
+        });
+        Fonts::install(reference.dom(), hack_configuration()).unwrap();
+        reference.start();
+        let reference_shape = Fonts::shape_text(
+            reference.dom(),
+            "AV",
+            &style.font,
+            style.to_metrics(1.0),
+            300.0,
+        )
+        .unwrap();
+        let reference_advances = advances(&reference_shape);
+        crate::column(|| {
+            RenderText::new().show("AV", &style);
+            crate::widgets::TextBox::new()
+                .style(style.clone())
+                .show("AV");
+        });
+        reference.finish();
+        reference.paint();
+
+        assert_eq!(measured_advances, reference_advances);
+        assert_eq!(
+            draw_positions(&actual_frame),
+            draw_positions(&frame_snapshot(&reference)),
+            "retained label and editor geometry matches a fresh B context"
+        );
+        assert_eq!(Fonts::generation(ui.dom()), old_generation + 1);
+    }
+
+    #[test]
+    fn ambiguous_explicit_real_faces_reject_the_candidate_atomically() {
+        static ARABIC: &[u8] =
+            include_bytes!("../assets/test-fonts/SE564ArabicFixture-Regular.ttf");
+        let mut wider = ARABIC.to_vec();
+        widen_font_advances(&mut wider, 180);
+        assert_ne!(
+            isolated_fixture_advances(ARABIC, "Fixture One"),
+            isolated_fixture_advances(&wider, "Fixture Two"),
+            "the two same-name fixture sources have distinguishable metrics"
+        );
+
+        let mut ui = Yakui::new();
+        let old = frame(&mut ui, "AV");
+        let old_generation = Fonts::generation(ui.dom());
+        for (first_alias, second_alias) in [("Fixture One", "Fixture Two"), ("Shared", "Shared")] {
+            let mut config = FontConfiguration::new("en-US");
+            config
+                .add_font_source(
+                    cosmic_text::fontdb::Source::Binary(Arc::new(ARABIC.to_vec())),
+                    FontAttributes {
+                        family_name: Some(first_alias.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .add_font_source(
+                    cosmic_text::fontdb::Source::Binary(Arc::new(wider.clone())),
+                    FontAttributes {
+                        family_name: Some(second_alias.into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            assert!(matches!(
+                Fonts::install(ui.dom(), config),
+                Err(FontConfigurationError::AmbiguousFace(_))
+            ));
+            assert_eq!(Fonts::generation(ui.dom()), old_generation);
+            assert_eq!(frame(&mut ui, "AV"), old);
+        }
+    }
+
+    #[test]
+    fn face_selector_preserves_variable_weight_with_a_static_neighbor() {
+        static ROBOTO: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+        let mut static_bold = ROBOTO.to_vec();
+        set_font_weight(&mut static_bold, 700);
+        widen_font_advances(&mut static_bold, 120);
+
+        let mut config = FontConfiguration::new("en-US");
+        config
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(ROBOTO.to_vec())),
+                FontAttributes {
+                    family_name: Some("Variable Alias".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(static_bold)),
+                FontAttributes {
+                    family_name: Some("Static Bold Alias".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut fonts = config.build().unwrap();
+        fonts
+            .font_selection
+            .font_keys
+            .get_mut("Variable Alias")
+            .unwrap()[0]
+            .variable_weight = Some(VariableWeightRange {
+            min: 100.0,
+            max: 900.0,
+        });
+
+        let key = FontKey {
+            family: FontFamily::Name("Variable Alias".into()),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        };
+        let attrs = fonts.font_selection.get_cosmic_attrs_for_system(&key);
+        assert_eq!(attrs.weight, cosmic_text::Weight::BOLD);
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(16.0, 20.0));
+        buffer.set_size(None, None);
+        buffer.set_text("AV", &attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts.font_system, false);
+
+        let weights = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| {
+                fonts
+                    .font_system
+                    .db()
+                    .face(glyph.font_id)
+                    .expect("shaped glyph has a registered face")
+                    .weight
+            })
+            .collect::<Vec<_>>();
+        assert!(!weights.is_empty());
+        assert!(weights
+            .iter()
+            .all(|weight| *weight == cosmic_text::fontdb::Weight::NORMAL));
+    }
+
+    fn advances(buffer: &cosmic_text::Buffer) -> Vec<f32> {
+        buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.w))
+            .collect()
+    }
+
+    fn draw_positions(snapshot: &[DrawSnapshot]) -> Vec<Vec<[f32; 2]>> {
+        snapshot
+            .iter()
+            .map(|(_, _, vertices)| {
+                vertices
+                    .iter()
+                    .map(|vertex| [vertex[0], vertex[1]])
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn widen_font_advances(font: &mut [u8], delta: u16) {
+        let table_count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let mut hhea = None;
+        let mut hmtx = None;
+        for index in 0..table_count {
+            let offset = 12 + index * 16;
+            let tag = &font[offset..offset + 4];
+            let table_offset =
+                u32::from_be_bytes(font[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            if tag == b"hhea" {
+                hhea = Some(table_offset);
+            } else if tag == b"hmtx" {
+                hmtx = Some(table_offset);
+            }
+        }
+        let hhea = hhea.expect("fixture has hhea table");
+        let hmtx = hmtx.expect("fixture has hmtx table");
+        let metrics = u16::from_be_bytes([font[hhea + 34], font[hhea + 35]]) as usize;
+        for index in 0..metrics {
+            let offset = hmtx + index * 4;
+            let advance = u16::from_be_bytes([font[offset], font[offset + 1]]);
+            font[offset..offset + 2].copy_from_slice(&advance.saturating_add(delta).to_be_bytes());
+        }
+    }
+
+    fn set_font_weight(font: &mut [u8], weight: u16) {
+        let table_count = u16::from_be_bytes([font[4], font[5]]) as usize;
+        for index in 0..table_count {
+            let offset = 12 + index * 16;
+            if &font[offset..offset + 4] == b"OS/2" {
+                let table_offset =
+                    u32::from_be_bytes(font[offset + 8..offset + 12].try_into().unwrap()) as usize;
+                font[table_offset + 4..table_offset + 6].copy_from_slice(&weight.to_be_bytes());
+                return;
+            }
+        }
+        panic!("fixture has OS/2 table");
+    }
+
+    fn isolated_fixture_advances(bytes: &[u8], alias: &'static str) -> Vec<f32> {
+        let mut config = FontConfiguration::new("en-US");
+        config
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(bytes.to_vec())),
+                FontAttributes {
+                    family_name: Some(alias.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut fonts = config.build().unwrap();
+        let key = FontKey {
+            family: FontFamily::Name(alias.into()),
+            ..Default::default()
+        };
+        let attrs = fonts.font_selection.get_cosmic_attrs_for_system(&key);
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(16.0, 20.0));
+        buffer.set_size(None, None);
+        buffer.set_text("AV", &attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts.font_system, false);
+        advances(&buffer)
     }
 
     #[test]
@@ -1412,19 +1855,66 @@ mod tests {
             .unwrap()
             .alias_sans_serif("Shared UI");
 
-        let fonts = config.build().unwrap();
-        let attrs = fonts.font_selection.get_cosmic_attrs(&FontKey {
+        let mut fonts = config.build().unwrap();
+        let key = FontKey {
             family: FontFamily::SansSerif,
             ..Default::default()
-        });
+        };
+        let attrs = fonts.font_selection.get_cosmic_attrs(&key);
         assert!(matches!(attrs.family, cosmic_text::Family::Name("Hack")));
+        let shaping_attrs = fonts.font_selection.get_cosmic_attrs_for_system(&key);
+
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(16.0, 20.0));
+        buffer.set_size(None, None);
+        buffer.set_text(
+            "AWM 80",
+            &shaping_attrs,
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(&mut fonts.font_system, false);
+        let selected = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| {
+                fonts
+                    .font_system
+                    .db()
+                    .face(glyph.font_id)
+                    .and_then(|face| face.families.first())
+                    .map(|family| family.0.as_str())
+                    .expect("shaped glyph has a registered face")
+            })
+            .collect::<Vec<_>>();
+        assert!(selected.iter().all(|family| *family == "Hack"));
+
+        let mut reference = hack_configuration().build().unwrap();
+        let reference_attrs = reference
+            .font_selection
+            .get_cosmic_attrs_for_system(&FontKey {
+                family: FontFamily::SansSerif,
+                ..Default::default()
+            });
+        let mut reference_buffer =
+            cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(16.0, 20.0));
+        reference_buffer.set_size(None, None);
+        reference_buffer.set_text(
+            "AWM 80",
+            &reference_attrs,
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        reference_buffer.shape_until_scroll(&mut reference.font_system, false);
+        assert_eq!(advances(&buffer), advances(&reference_buffer));
     }
 
     #[test]
     fn cosmic_fallback_shapes_arabic_and_bidi_from_the_declared_face() {
         let mut fonts = arabic_configuration().build().unwrap();
         let style = TextStyle::label();
-        let attrs = fonts.font_selection.get_cosmic_attrs(&style.font);
+        let attrs = fonts
+            .font_selection
+            .get_cosmic_attrs_for_system(&style.font);
         let mut buffer = cosmic_text::Buffer::new_empty(style.to_metrics(1.0));
         buffer.set_size(None, None);
         let text = "AB السَّلَامُ 12";

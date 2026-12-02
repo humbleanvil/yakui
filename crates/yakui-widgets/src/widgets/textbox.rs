@@ -424,7 +424,7 @@ impl Widget for TextBoxWidget {
                         &self.text,
                         &fonts
                             .font_selection
-                            .get_cosmic_attrs(&self.props.style.font),
+                            .get_cosmic_attrs_for_system(&self.props.style.font),
                         cosmic_text::Shaping::Advanced,
                         None,
                     );
@@ -436,7 +436,7 @@ impl Widget for TextBoxWidget {
             } else if font_changed && fonts.face_count > 0 {
                 let attrs = fonts
                     .font_selection
-                    .get_cosmic_attrs(&self.props.style.font);
+                    .get_cosmic_attrs_for_system(&self.props.style.font);
                 let cursor = editor.cursor();
                 let selection = editor.selection();
                 let scroll = editor.with_buffer(|buffer| buffer.scroll());

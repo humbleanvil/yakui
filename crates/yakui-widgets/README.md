@@ -12,28 +12,39 @@ Each DOM owns one installed font generation. Construct a complete replacement
 with `yakui::font::FontConfiguration` and install it with
 `Fonts::install(dom, configuration)`. Installation snapshots binary and file
 sources, validates aliases and fallback families, and leaves the current
-generation in place on error. The new set becomes active at the next widget
-build after that build's queued input has run; paint between installation and
-that boundary continues using the previous set. `FontConfiguration::new(locale)`
-is an empty set for clearing fonts, while `Default` includes the bundled
-Roboto-Regular face. Reinstalling an equivalent declaration is inert.
+generation in place on error. The new set becomes visible at the next widget
+build after that build's queued input has run; the first font read in that build
+also makes it the generation used by retained widgets. Input and paint between
+installation and that boundary continue using the previous set.
+`FontConfiguration::new(locale)` is an empty set for clearing fonts, while
+`Default` includes the bundled Roboto-Regular face. Reinstalling an equivalent
+declaration is inert.
 
 Family aliases and `FontAttributes::family_name` select faces by the alias
-Yakui uses; Cosmic Text still matches the face's real database family. Generic
-families without an inferred or explicit alias, and unavailable named-family
-requests, resolve to the deterministic primary installed family. The
-`forbidden` list excludes faces from unconstrained secondary fallback while
+Yakui uses. Yakui pins primary shaping to that exact face while preserving the
+face's original database family names for Cosmic Text's native fallback.
+Generic families without an inferred or explicit alias, and unavailable
+named-family requests, resolve to the deterministic primary installed family.
+The `forbidden` list excludes faces from unconstrained secondary fallback while
 keeping the requested primary usable. Configure `FontFallback` with immutable
 common and per-script family lists; those names must be present in the installed
 database. System-font discovery is optional and snapshots this machine's font
-set when the configuration is built.
+set when the configuration is built. When system discovery is enabled, an
+explicit face takes precedence over a discovered face with the same registered
+family, style, stretch and weight. Duplicate system matches keep the first
+discovered face. Explicit sources that create an ambiguous database match are
+rejected atomically when they repeat a real-family/style/stretch/weight match.
+Different weights remain available even under separate Yakui aliases: primary
+shaping uses a private selector for the chosen face, while Cosmic's native
+fallback keeps each face's original family names.
 Unsupported `.notdef` glyphs and an empty installed font set use the existing
 paint refusal result. Blank and default-ignorable text remains a successful
 zero-ink result. Call `Fonts::generation(dom)` for read-only diagnostics.
 `Fonts::shape_text(dom, text, key, metrics, width)` returns an owned shaped
-buffer for the active set, or `None` when it has no faces. Shaping never
-activates a staged replacement. Font IDs in the buffer are generation-local;
-compare them only with IDs from the same `Fonts::generation(dom)` value.
+buffer for the generation visible to the current widget build, or `None` when
+it has no faces. Outside a widget build it reads the active set. Font IDs in the
+buffer are generation-local; compare them only with IDs from the same
+`Fonts::generation(dom)` value.
 
 The built-in test face is `assets/Roboto-Regular.ttf`, under its adjacent
 `Roboto-Regular-LICENSE.txt` (Apache License 2.0). The example-only Hack face

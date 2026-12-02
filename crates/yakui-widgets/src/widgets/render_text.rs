@@ -245,7 +245,9 @@ impl Widget for RenderTextWidget {
             if text_changed {
                 buffer.set_text(
                     &self.text,
-                    &fonts.font_selection.get_cosmic_attrs(&self.style.font),
+                    &fonts
+                        .font_selection
+                        .get_cosmic_attrs_for_system(&self.style.font),
                     cosmic_text::Shaping::Advanced,
                     self.style.align.into(),
                 );
@@ -517,7 +519,7 @@ pub fn measure_text_width(
     buffer.set_size(max_width, None);
     buffer.set_text(
         text,
-        &font_selection.get_cosmic_attrs(&style.font),
+        &font_selection.get_cosmic_attrs_for_system(&style.font),
         cosmic_text::Shaping::Advanced,
         None,
     );
@@ -553,7 +555,7 @@ pub fn measure_text_height(
     buffer.set_size(max_width, None);
     buffer.set_text(
         text,
-        &font_selection.get_cosmic_attrs(&style.font),
+        &font_selection.get_cosmic_attrs_for_system(&style.font),
         cosmic_text::Shaping::Advanced,
         None,
     );
