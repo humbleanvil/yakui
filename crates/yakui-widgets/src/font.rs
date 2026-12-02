@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use cosmic_text::skrifa::MetadataProvider;
 use yakui_core::dom::Dom;
 
 use crate::style::{FontFamily, FontKey, FontStyle, FontWeight, FontWidth};
@@ -200,7 +201,7 @@ impl FontConfiguration {
         let mut selection = FontSelection::new();
         if self.load_system_fonts {
             for face in database.faces() {
-                selection.insert_cosmic_attrs(face, &FontAttributes::default());
+                selection.insert_cosmic_attrs(&database, face, &FontAttributes::default());
             }
         }
         for (bytes, attributes) in self.sources {
@@ -213,7 +214,7 @@ impl FontConfiguration {
             }
             for id in ids {
                 if let Some(face) = database.face(id) {
-                    selection.insert_cosmic_attrs(face, &attributes);
+                    selection.insert_cosmic_attrs(&database, face, &attributes);
                 }
             }
         }
@@ -379,11 +380,37 @@ pub struct FontAttributes {
     pub font_features: Vec<Feature>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct FontKeyWithoutFamily {
     stretch: FontWidth,
     style: FontStyle,
     weight: FontWeight,
+    variable_weight: Option<VariableWeightRange>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VariableWeightRange {
+    min: f32,
+    max: f32,
+}
+
+impl VariableWeightRange {
+    fn contains(self, weight: FontWeight) -> bool {
+        (weight.0 as f32) >= self.min && (weight.0 as f32) <= self.max
+    }
+}
+
+impl FontKeyWithoutFamily {
+    fn effective_weight(self, requested: FontWeight) -> FontWeight {
+        if self
+            .variable_weight
+            .is_some_and(|axis| axis.contains(requested))
+        {
+            requested
+        } else {
+            self.weight
+        }
+    }
 }
 
 /// Storage for [`cosmic_text::AttrsOwned`] for widgets to borrow.
@@ -416,6 +443,7 @@ impl FontSelection {
 
     fn insert_cosmic_attrs(
         &mut self,
+        database: &cosmic_text::fontdb::Database,
         face: &cosmic_text::fontdb::FaceInfo,
         font_attrs: &FontAttributes,
     ) {
@@ -472,6 +500,19 @@ impl FontSelection {
                 stretch: key.stretch,
                 style: key.style,
                 weight: key.weight,
+                variable_weight: database
+                    .with_face_data(face.id, |font_data, face_index| {
+                        let font =
+                            cosmic_text::skrifa::FontRef::from_index(font_data, face_index).ok()?;
+                        let axis = font
+                            .axes()
+                            .get_by_tag(cosmic_text::skrifa::Tag::new(b"wght"))?;
+                        Some(VariableWeightRange {
+                            min: axis.min_value(),
+                            max: axis.max_value(),
+                        })
+                    })
+                    .flatten(),
             });
 
         if let Some(old) = self.cosmic_attrs.insert(key.clone(), attrs) {
@@ -491,7 +532,7 @@ impl FontSelection {
         }
     }
 
-    fn query(&self, font_key: &FontKey) -> Option<FontKey> {
+    fn query(&self, font_key: &FontKey) -> Option<(FontKey, FontKeyWithoutFamily)> {
         let name = match &font_key.family {
             FontFamily::Name(v) => v,
             _ => return None,
@@ -505,12 +546,15 @@ impl FontSelection {
         if let Some(index) = find_best_match(candidates.as_slice(), font_key) {
             let result = candidates[index];
 
-            Some(FontKey {
-                family: font_key.family.clone(),
-                stretch: result.stretch,
-                style: result.style,
-                weight: result.weight,
-            })
+            Some((
+                FontKey {
+                    family: font_key.family.clone(),
+                    stretch: result.stretch,
+                    style: result.style,
+                    weight: result.weight,
+                },
+                result,
+            ))
         } else {
             None
         }
@@ -542,8 +586,8 @@ impl FontSelection {
             weight: font_key.weight,
         };
 
-        self.query(&requested)
-            .and_then(|font_key| self.cosmic_attrs.get(&font_key))
+        let selected = self
+            .query(&requested)
             .or_else(|| {
                 let primary = self.font_keys.keys().next()?;
                 let primary_key = FontKey {
@@ -553,27 +597,27 @@ impl FontSelection {
                     weight: font_key.weight,
                 };
                 self.query(&primary_key)
-                    .and_then(|font_key| self.cosmic_attrs.get(&font_key))
             })
             .or_else(|| {
                 let primary = self.font_keys.keys().next()?;
-                self.font_keys.get(primary)?.first().and_then(|key| {
-                    self.cosmic_attrs.get(&FontKey {
-                        family: FontFamily::Name(primary.clone()),
-                        stretch: key.stretch,
-                        style: key.style,
-                        weight: key.weight,
-                    })
+                self.font_keys.get(primary)?.first().map(|key| {
+                    (
+                        FontKey {
+                            family: FontFamily::Name(primary.clone()),
+                            stretch: key.stretch,
+                            style: key.style,
+                            weight: key.weight,
+                        },
+                        *key,
+                    )
                 })
-            })
-            .map(|attrs| {
-                // variable fonts exist so maybe our stored attribute is wrong anyway--the weight and stretch returned would simply be bogus
-                // cosmic-text is capable of handling them, but fontdb::FaceInfo doesn't report this kind of info,
-                // so we'll just pretend a match exists and move on with our day :)
-                attrs
-                    .as_attrs()
-                    .weight(font_key.weight.into())
-                    .stretch(font_key.stretch.into())
+            });
+
+        selected
+            .and_then(|(selected_key, selected_face)| {
+                let attrs = self.cosmic_attrs.get(&selected_key)?;
+                let weight = selected_face.effective_weight(font_key.weight);
+                Some(attrs.as_attrs().weight(weight.into()))
             })
             .unwrap_or_else(|| {
                 log::warn!(
@@ -933,6 +977,39 @@ mod tests {
 
     type DrawSnapshot = (ManagedTextureId, Vec<u8>, Vec<[f32; 8]>);
 
+    #[test]
+    fn synthetic_weight_uses_only_an_in_range_variable_axis() {
+        let static_face = FontKeyWithoutFamily {
+            weight: FontWeight::NORMAL,
+            ..Default::default()
+        };
+        assert_eq!(
+            static_face.effective_weight(FontWeight::BOLD),
+            FontWeight::NORMAL
+        );
+
+        let variable_face = FontKeyWithoutFamily {
+            weight: FontWeight::NORMAL,
+            variable_weight: Some(VariableWeightRange {
+                min: 100.0,
+                max: 900.0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            variable_face.effective_weight(FontWeight::THIN),
+            FontWeight::THIN
+        );
+        assert_eq!(
+            variable_face.effective_weight(FontWeight::BLACK),
+            FontWeight::BLACK
+        );
+        assert_eq!(
+            variable_face.effective_weight(FontWeight(901)),
+            FontWeight::NORMAL
+        );
+    }
+
     #[derive(Debug)]
     struct InstallInLayout(FontConfiguration);
 
@@ -1147,6 +1224,15 @@ mod tests {
         assert!(!sans_render.is_empty());
         let generation = Fonts::generation(ui.dom());
 
+        let mut bold_style = sans_style.clone();
+        bold_style.font.weight = FontWeight::BOLD;
+        let (bold_result, bold_render) = frame_with_style(&mut ui, "café", &bold_style);
+        assert!(!bold_result.text_refused());
+        assert_eq!(
+            bold_render, sans_render,
+            "static primary retains its face weight"
+        );
+
         let mut unknown_style = sans_style.clone();
         unknown_style.font.family = FontFamily::Name("Unavailable Test Family".into());
         let (unknown_result, unknown_render) = frame_with_style(&mut ui, "café", &unknown_style);
@@ -1162,6 +1248,9 @@ mod tests {
         let (textbox_result, sans_textbox) = textbox_frame(&mut ui, "café", &sans_style);
         assert!(!textbox_result.text_refused());
         assert!(!sans_textbox.is_empty());
+        let (bold_textbox_result, bold_textbox) = textbox_frame(&mut ui, "café", &bold_style);
+        assert!(!bold_textbox_result.text_refused());
+        assert_eq!(bold_textbox, sans_textbox);
         let (unknown_textbox_result, unknown_textbox) =
             textbox_frame(&mut ui, "café", &unknown_style);
         assert!(!unknown_textbox_result.text_refused());
