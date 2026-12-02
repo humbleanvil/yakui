@@ -9,14 +9,14 @@ use yakui_core::geometry::{Color, Constraints, FlexFit, Vec2};
 use yakui_core::input::{KeyCode, Modifiers, MouseButton};
 use yakui_core::navigation::NavDirection;
 use yakui_core::widget::{EventContext, FocusPolicy, LayoutContext, PaintContext, Widget};
-use yakui_core::{context, Response};
+use yakui_core::{context, Response, WidgetId};
 
 use crate::clipboard::ClipboardHolder;
 use crate::font::Fonts;
 use crate::shapes;
 use crate::style::{TextAlignment, TextStyle};
 use crate::util::widget;
-use crate::widgets::RenderTextResponse;
+use crate::widgets::{RenderTextResponse, RenderTextWidget};
 use crate::{auto_builders, colors, pad};
 
 use super::{Pad, RenderText};
@@ -123,7 +123,8 @@ pub struct TextBoxWidget {
     preedit_cursor: Option<cosmic_text::Cursor>,
     preedit_cursor_end: Option<cosmic_text::Cursor>,
 
-    render_text_response: RenderTextResponse,
+    render_text_id: Option<WidgetId>,
+    render_text_response: Cell<RenderTextResponse>,
 
     cosmic_editor: RefCell<Option<cosmic_text::Editor<'static>>>,
     is_textbox_empty: bool,
@@ -187,7 +188,8 @@ impl Widget for TextBoxWidget {
             preedit_cursor: None,
             preedit_cursor_end: None,
 
-            render_text_response: RenderTextResponse::default(),
+            render_text_id: None,
+            render_text_response: Cell::new(RenderTextResponse::default()),
 
             cosmic_editor: RefCell::new(None),
             is_textbox_empty: true,
@@ -311,8 +313,9 @@ impl Widget for TextBoxWidget {
                 // TODO: Madeline Sparkles: this entire thing shouldn't be needed but there's a bug in cosmic-text.
                 editor.with_buffer_mut(|buffer| {
                     let mut scroll = buffer.scroll();
-                    let scrollable_area = self.render_text_response.measured_size.y
-                        - self.render_text_response.physical_size.y;
+                    let render_text_response = self.render_text_response.get();
+                    let scrollable_area =
+                        render_text_response.measured_size.y - render_text_response.physical_size.y;
                     scroll.vertical = scroll.vertical.clamp(0.0, scrollable_area.max(0.0));
 
                     if scroll != buffer.scroll() {
@@ -365,14 +368,14 @@ impl Widget for TextBoxWidget {
                 render_text.cursor_color = self.props.cursor_color;
             }
 
-            let response = render_text
-                .show_with_scroll(text, style, new_scroll)
-                .into_inner();
+            let response = render_text.show_with_scroll(text, style, new_scroll);
+            self.render_text_id = Some(response.id);
+            let response = response.into_inner();
 
-            if self.render_text_response != response {
+            if self.render_text_response.get() != response {
                 self.size_changed.set(true);
             }
-            self.render_text_response = response;
+            self.render_text_response.set(response);
         });
 
         Self::Response {
@@ -388,34 +391,68 @@ impl Widget for TextBoxWidget {
     }
 
     fn layout(&self, ctx: LayoutContext<'_>, constraints: Constraints) -> Vec2 {
+        let dom = ctx.dom;
+        let input = ctx.input;
+        let layout = ctx.layout;
+        let paint = ctx.paint;
+
         if self.retire_composition.take() {
-            ctx.input.retire_composition(ctx.dom.current());
+            input.retire_composition(dom.current());
         }
 
         if self.active {
-            ctx.input.enable_text_input();
+            input.enable_text_input();
         }
 
-        let size_changed = self.size_changed.get();
+        // Lay out the real child first so the editor uses this frame's exact width
+        // and height, including padding, inline measurement, and the active constraints.
+        let size = self.default_layout(
+            LayoutContext {
+                dom,
+                input,
+                layout: &mut *layout,
+                paint,
+            },
+            constraints,
+        );
+
+        let render_text_node = dom.get(self.render_text_id.unwrap()).unwrap();
+        let render_text = render_text_node
+            .widget
+            .as_any()
+            .downcast_ref::<RenderTextWidget>()
+            .unwrap();
+        let render_text_response = render_text.layout_response();
+        let render_text_scroll = render_text.layout_scroll();
+        let scale_factor = layout.scale_factor();
+        let size_changed =
+            self.size_changed.get() || render_text_response != self.render_text_response.get();
 
         let text_changed = self.text_changed.take();
-        let scroll_changed = self.scroll_changed.take();
+        let mut scroll_changed = self.scroll_changed.take();
 
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
-        let fonts = ctx.dom.get_global_or_init(Fonts::default);
+        let fonts = dom.get_global_or_init(Fonts::default);
         fonts.with_inner(|fonts| {
             let scroll = editor.with_buffer(|buffer| buffer.scroll());
 
             if size_changed {
                 editor.with_buffer_mut(|buffer| {
-                    buffer.set_metrics(self.props.style.to_metrics(ctx.layout.scale_factor()));
+                    buffer.set_metrics(self.props.style.to_metrics(scale_factor));
                     buffer.set_size(
-                        Some(self.render_text_response.physical_size.x),
-                        self.render_text_response.max_size.1,
+                        Some(render_text_response.physical_size.x),
+                        render_text_response.max_size.1,
                     );
                 });
+            }
+
+            if let Some(render_text_scroll) = render_text_scroll {
+                if scroll != render_text_scroll {
+                    editor.with_buffer_mut(|buffer| buffer.set_scroll(render_text_scroll));
+                    scroll_changed = true;
+                }
             }
 
             if size_changed || text_changed || scroll_changed {
@@ -428,7 +465,10 @@ impl Widget for TextBoxWidget {
             }
         });
 
-        self.default_layout(ctx, constraints)
+        self.render_text_response.set(render_text_response);
+        self.size_changed.set(false);
+
+        size
     }
 
     fn paint(&self, ctx: PaintContext<'_>) {

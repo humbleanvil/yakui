@@ -1,7 +1,7 @@
 //! Presentation updates preserve the stock editor's real input session.
 use yakui::{
     event::Event,
-    input::{KeyCode, Modifiers},
+    input::{KeyCode, Modifiers, MouseButton},
     style::{FontWeight, TextAlignment, TextStyle},
     widgets::TextBox,
     Color, Constraints, Vec2, WidgetId, Yakui,
@@ -56,7 +56,20 @@ impl Editor {
         self.ui.handle_event(Event::TextInput(ch));
     }
 
-    fn rendered_text_height(&self) -> f32 {
+    fn click_text_at(&mut self, x: f32, y: f32) {
+        let rect = self.ui.layout_dom().get(self.id.unwrap()).unwrap().rect;
+        self.ui.handle_event(Event::CursorMoved(Some(
+            rect.pos() + Vec2::new(8.0 + x, 8.0 + y),
+        )));
+        for down in [true, false] {
+            self.ui.handle_event(Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down,
+            });
+        }
+    }
+
+    fn rendered_text_size(&self) -> Vec2 {
         let mut pending = self
             .ui
             .dom()
@@ -67,7 +80,7 @@ impl Editor {
         while let Some(id) = pending.pop() {
             let node = self.ui.dom().get(id).unwrap();
             if node.widget.type_name().ends_with("RenderTextWidget") {
-                return self.ui.layout_dom().get(id).unwrap().rect.size().y;
+                return self.ui.layout_dom().get(id).unwrap().rect.size();
             }
             pending.extend_from_slice(&node.children);
         }
@@ -105,13 +118,43 @@ fn metric_reflow_preserves_logical_insertion_location() {
     for _ in 0..8 {
         p.key(KeyCode::ArrowRight, true, false);
     }
-    let previous_height = p.rendered_text_height();
+    let previous_height = p.rendered_text_size().y;
     p.style.font_size *= 1.8;
     p.build();
-    assert!(p.rendered_text_height() > previous_height);
+    assert!(p.rendered_text_size().y > previous_height);
     p.type_char('X');
     p.build();
     assert_eq!(p.text, "one two Xthree four five six");
+}
+
+#[test]
+fn click_after_first_metric_reflow_uses_current_rendered_width() {
+    fn click_insert_after_reflow(settle: bool) -> (String, f32, f32) {
+        let mut p = Editor::new("abcdefghij");
+        p.build();
+        let previous_width = p.rendered_text_size().x;
+        p.style.font_size *= 2.0;
+        p.build();
+        let current_width = p.rendered_text_size().x;
+        if settle {
+            p.build();
+        }
+        p.focus();
+        p.click_text_at((previous_width + current_width) * 0.5, 1.0);
+        p.type_char('X');
+        p.build();
+        (p.text, previous_width, current_width)
+    }
+
+    let first_layout = click_insert_after_reflow(false);
+    let settled_layout = click_insert_after_reflow(true);
+    assert!(settled_layout.2 > settled_layout.1);
+    assert_eq!(settled_layout.0, "abcdefgXhij");
+    assert_eq!(
+        first_layout.0, settled_layout.0,
+        "first post-reflow click should match settled child geometry; old width {}, new width {}",
+        first_layout.1, first_layout.2
+    );
 }
 
 #[test]
