@@ -32,6 +32,7 @@ pub struct PaintLimits {
 #[derive(Debug)]
 pub struct PaintDom {
     textures: Arc<RwLock<Textures>>,
+    result: PaintResult,
     surface_size: Vec2,
     unscaled_viewport: Rect,
     scale_factor: f32,
@@ -40,6 +41,23 @@ pub struct PaintDom {
 
     layers: PaintLayers,
     clip_stack: Vec<Rect>,
+}
+
+/// A compact result for the most recent full paint traversal.
+///
+/// Copy this value after [`PaintDom::paint_all`] to observe whether text was
+/// omitted. The corresponding geometry and textures remain available through
+/// [`PaintDom::layers`] and [`PaintDom::textures`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaintResult {
+    text_refused: bool,
+}
+
+impl PaintResult {
+    /// Whether a text label was omitted because a glyph could not be painted.
+    pub fn text_refused(&self) -> bool {
+        self.text_refused
+    }
 }
 
 /// Stores textures for one or more `PaintDom` instances.
@@ -103,6 +121,7 @@ impl PaintDom {
     pub fn new() -> Self {
         Self {
             textures: Default::default(),
+            result: PaintResult::default(),
             surface_size: Vec2::ONE,
             unscaled_viewport: Rect::ONE,
             scale_factor: 1.0,
@@ -208,8 +227,19 @@ impl PaintDom {
         profiling::scope!("PaintDom::paint_all");
         log::debug!("PaintDom:paint_all()");
 
+        self.result = PaintResult::default();
         self.layers.clear();
         self.paint(dom, layout, dom.root());
+    }
+
+    /// Returns the copied result of the most recent full paint traversal.
+    pub fn result(&self) -> PaintResult {
+        self.result
+    }
+
+    /// Reports that a complete text label was omitted during painting.
+    pub fn report_text_refusal(&mut self) {
+        self.result.text_refused = true;
     }
 
     /// Add a texture to the Paint DOM, returning an ID that can be used to
