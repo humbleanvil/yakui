@@ -217,7 +217,7 @@ impl Widget for RenderTextWidget {
         Fonts::with_build(ctx.dom, |fonts| {
             let generation_changed =
                 self.font_generation.replace(fonts.generation) != fonts.generation;
-            let text_changed = self.text_changed.take() || generation_changed;
+            let mut text_changed = self.text_changed.take() || generation_changed;
             ctx.dom
                 .get_global_or_init(TextGlobalState::new)
                 .sync_font_generation(fonts.generation);
@@ -236,12 +236,11 @@ impl Widget for RenderTextWidget {
             self.scale_factor.set(Some(ctx.layout.scale_factor()));
 
             let mut buffer_ref = self.buffer.borrow_mut();
+            let buffer_created = buffer_ref.is_none();
             let buffer = buffer_ref.get_or_insert_with(|| {
-                cosmic_text::Buffer::new(
-                    &mut fonts.font_system,
-                    self.style.to_metrics(ctx.layout.scale_factor()),
-                )
+                cosmic_text::Buffer::new_empty(self.style.to_metrics(ctx.layout.scale_factor()))
             });
+            text_changed |= buffer_created;
 
             if text_changed {
                 buffer.set_text(
@@ -514,7 +513,7 @@ pub fn measure_text_width(
     scale_factor: f32,
     max_width: Option<f32>,
 ) -> f32 {
-    let mut buffer = cosmic_text::Buffer::new(font_system, style.to_metrics(scale_factor));
+    let mut buffer = cosmic_text::Buffer::new_empty(style.to_metrics(scale_factor));
     buffer.set_size(max_width, None);
     buffer.set_text(
         text,
@@ -550,7 +549,7 @@ pub fn measure_text_height(
     scale_factor: f32,
     max_width: Option<f32>,
 ) -> f32 {
-    let mut buffer = cosmic_text::Buffer::new(font_system, style.to_metrics(scale_factor));
+    let mut buffer = cosmic_text::Buffer::new_empty(style.to_metrics(scale_factor));
     buffer.set_size(max_width, None);
     buffer.set_text(
         text,

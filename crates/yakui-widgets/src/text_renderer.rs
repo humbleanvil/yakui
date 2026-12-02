@@ -503,8 +503,7 @@ mod tests {
         db.load_font_data(include_bytes!("../assets/Roboto-Regular.ttf").to_vec());
         let mut font_system =
             cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
-        let mut buffer =
-            cosmic_text::Buffer::new(&mut font_system, cosmic_text::Metrics::new(16.0, 20.0));
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(16.0, 20.0));
         buffer.set_size(None, None);
 
         let mut shape = |text: &str| {

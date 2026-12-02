@@ -380,12 +380,13 @@ pub struct FontAttributes {
     pub font_features: Vec<Feature>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct FontKeyWithoutFamily {
+#[derive(Debug)]
+struct FontFaceSelection {
     stretch: FontWidth,
     style: FontStyle,
     weight: FontWeight,
     variable_weight: Option<VariableWeightRange>,
+    cosmic_attrs: cosmic_text::AttrsOwned,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -400,8 +401,8 @@ impl VariableWeightRange {
     }
 }
 
-impl FontKeyWithoutFamily {
-    fn effective_weight(self, requested: FontWeight) -> FontWeight {
+impl FontFaceSelection {
+    fn effective_weight(&self, requested: FontWeight) -> FontWeight {
         if self
             .variable_weight
             .is_some_and(|axis| axis.contains(requested))
@@ -419,8 +420,7 @@ impl FontKeyWithoutFamily {
 ///
 /// The name will always be the first one in the list, which would be English US, unless it's missing. See also: [`cosmic_text::fontdb::FaceInfo`].
 pub struct FontSelection {
-    font_keys: BTreeMap<Cow<'static, str>, Vec<FontKeyWithoutFamily>>,
-    cosmic_attrs: HashMap<FontKey, cosmic_text::AttrsOwned>,
+    font_keys: BTreeMap<Cow<'static, str>, Vec<FontFaceSelection>>,
     serif_family: Cow<'static, str>,
     sans_serif_family: Cow<'static, str>,
     cursive_family: Cow<'static, str>,
@@ -432,7 +432,6 @@ impl FontSelection {
     fn new() -> Self {
         Self {
             font_keys: BTreeMap::new(),
-            cosmic_attrs: HashMap::new(),
             serif_family: Cow::default(),
             sans_serif_family: Cow::default(),
             cursive_family: Cow::default(),
@@ -493,31 +492,38 @@ impl FontSelection {
             weight: FontWeight::from(face.weight),
         };
 
-        self.font_keys
-            .entry(family_name)
-            .or_default()
-            .push(FontKeyWithoutFamily {
-                stretch: key.stretch,
-                style: key.style,
-                weight: key.weight,
-                variable_weight: database
-                    .with_face_data(face.id, |font_data, face_index| {
-                        let font =
-                            cosmic_text::skrifa::FontRef::from_index(font_data, face_index).ok()?;
-                        let axis = font
-                            .axes()
-                            .get_by_tag(cosmic_text::skrifa::Tag::new(b"wght"))?;
-                        Some(VariableWeightRange {
-                            min: axis.min_value(),
-                            max: axis.max_value(),
-                        })
+        let selected_face = FontFaceSelection {
+            stretch: key.stretch,
+            style: key.style,
+            weight: key.weight,
+            variable_weight: database
+                .with_face_data(face.id, |font_data, face_index| {
+                    let font =
+                        cosmic_text::skrifa::FontRef::from_index(font_data, face_index).ok()?;
+                    let axis = font
+                        .axes()
+                        .get_by_tag(cosmic_text::skrifa::Tag::new(b"wght"))?;
+                    Some(VariableWeightRange {
+                        min: axis.min_value(),
+                        max: axis.max_value(),
                     })
-                    .flatten(),
-            });
+                })
+                .flatten(),
+            cosmic_attrs: attrs,
+        };
+        self.insert_face(family_name, selected_face);
+    }
 
-        if let Some(old) = self.cosmic_attrs.insert(key.clone(), attrs) {
-            log::warn!("FontKey({key:?}) was already present with the following attributes:");
-            log::warn!("{old:#?}");
+    fn insert_face(&mut self, family_name: Cow<'static, str>, face: FontFaceSelection) {
+        let candidates = self.font_keys.entry(family_name).or_default();
+        if let Some(existing) = candidates.iter_mut().find(|candidate| {
+            candidate.stretch == face.stretch
+                && candidate.style == face.style
+                && candidate.weight == face.weight
+        }) {
+            *existing = face;
+        } else {
+            candidates.push(face);
         }
     }
 
@@ -532,7 +538,7 @@ impl FontSelection {
         }
     }
 
-    fn query(&self, font_key: &FontKey) -> Option<(FontKey, FontKeyWithoutFamily)> {
+    fn query(&self, font_key: &FontKey) -> Option<(FontKey, &FontFaceSelection)> {
         let name = match &font_key.family {
             FontFamily::Name(v) => v,
             _ => return None,
@@ -544,7 +550,7 @@ impl FontSelection {
         }
 
         if let Some(index) = find_best_match(candidates.as_slice(), font_key) {
-            let result = candidates[index];
+            let result = &candidates[index];
 
             Some((
                 FontKey {
@@ -561,15 +567,9 @@ impl FontSelection {
     }
 
     fn registered_family(&self, family_name: &str) -> Option<String> {
-        let family = self.font_keys.get_key_value(family_name)?.0.clone();
-        let key = self.font_keys.get(&family)?.first()?;
-        let attrs = self.cosmic_attrs.get(&FontKey {
-            family: FontFamily::Name(family),
-            stretch: key.stretch,
-            style: key.style,
-            weight: key.weight,
-        })?;
-        match attrs.as_attrs().family {
+        let family = self.font_keys.get_key_value(family_name)?.0;
+        let face = self.font_keys.get(family)?.first()?;
+        match face.cosmic_attrs.as_attrs().family {
             cosmic_text::Family::Name(family) => Some(family.to_owned()),
             _ => None,
         }
@@ -600,24 +600,23 @@ impl FontSelection {
             })
             .or_else(|| {
                 let primary = self.font_keys.keys().next()?;
-                self.font_keys.get(primary)?.first().map(|key| {
+                self.font_keys.get(primary)?.first().map(|face| {
                     (
                         FontKey {
                             family: FontFamily::Name(primary.clone()),
-                            stretch: key.stretch,
-                            style: key.style,
-                            weight: key.weight,
+                            stretch: face.stretch,
+                            style: face.style,
+                            weight: face.weight,
                         },
-                        *key,
+                        face,
                     )
                 })
             });
 
         selected
-            .and_then(|(selected_key, selected_face)| {
-                let attrs = self.cosmic_attrs.get(&selected_key)?;
+            .map(|(_, selected_face)| {
                 let weight = selected_face.effective_weight(font_key.weight);
-                Some(attrs.as_attrs().weight(weight.into()))
+                selected_face.cosmic_attrs.as_attrs().weight(weight.into())
             })
             .unwrap_or_else(|| {
                 log::warn!(
@@ -756,7 +755,7 @@ impl Fonts {
                 return None;
             }
             let attrs = fonts.font_selection.get_cosmic_attrs(key);
-            let mut buffer = cosmic_text::Buffer::new(&mut fonts.font_system, metrics);
+            let mut buffer = cosmic_text::Buffer::new_empty(metrics);
             buffer.set_size(Some(width), None);
             buffer.set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
             buffer.shape_until_scroll(&mut fonts.font_system, false);
@@ -789,7 +788,7 @@ impl Fonts {
 // (copied from `fontdb`)
 // https://www.w3.org/TR/2018/REC-css-fonts-3-20180920/#font-style-matching
 // Based on https://github.com/servo/font-kit
-fn find_best_match(candidates: &[FontKeyWithoutFamily], font_key: &FontKey) -> Option<usize> {
+fn find_best_match(candidates: &[FontFaceSelection], font_key: &FontKey) -> Option<usize> {
     debug_assert!(!candidates.is_empty());
 
     // Step 4.
@@ -979,22 +978,27 @@ mod tests {
 
     #[test]
     fn synthetic_weight_uses_only_an_in_range_variable_axis() {
-        let static_face = FontKeyWithoutFamily {
+        let static_face = FontFaceSelection {
             weight: FontWeight::NORMAL,
-            ..Default::default()
+            stretch: FontWidth::Normal,
+            style: FontStyle::Normal,
+            variable_weight: None,
+            cosmic_attrs: cosmic_text::AttrsOwned::new(&cosmic_text::Attrs::new()),
         };
         assert_eq!(
             static_face.effective_weight(FontWeight::BOLD),
             FontWeight::NORMAL
         );
 
-        let variable_face = FontKeyWithoutFamily {
+        let variable_face = FontFaceSelection {
             weight: FontWeight::NORMAL,
+            stretch: FontWidth::Normal,
+            style: FontStyle::Normal,
             variable_weight: Some(VariableWeightRange {
                 min: 100.0,
                 max: 900.0,
             }),
-            ..Default::default()
+            cosmic_attrs: cosmic_text::AttrsOwned::new(&cosmic_text::Attrs::new()),
         };
         assert_eq!(
             variable_face.effective_weight(FontWeight::THIN),
@@ -1008,6 +1012,43 @@ mod tests {
             variable_face.effective_weight(FontWeight(901)),
             FontWeight::NORMAL
         );
+    }
+
+    #[test]
+    fn duplicate_style_replaces_attrs_and_weight_metadata_together() {
+        let face = |family: &'static str, variable_weight| FontFaceSelection {
+            stretch: FontWidth::Normal,
+            style: FontStyle::Normal,
+            weight: FontWeight::NORMAL,
+            variable_weight,
+            cosmic_attrs: cosmic_text::AttrsOwned::new(
+                &cosmic_text::Attrs::new().family(cosmic_text::Family::Name(family)),
+            ),
+        };
+        let mut selection = FontSelection::new();
+        selection.insert_face(
+            "Shared UI".into(),
+            face(
+                "Inter Variable",
+                Some(VariableWeightRange {
+                    min: 100.0,
+                    max: 900.0,
+                }),
+            ),
+        );
+        selection.insert_face("Shared UI".into(), face("Roboto", None));
+
+        let faces = selection.font_keys.get("Shared UI").unwrap();
+        assert_eq!(faces.len(), 1);
+        assert!(faces[0].variable_weight.is_none());
+
+        let attrs = selection.get_cosmic_attrs(&FontKey {
+            family: FontFamily::Name("Shared UI".into()),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        });
+        assert!(matches!(attrs.family, cosmic_text::Family::Name("Roboto")));
+        assert_eq!(attrs.weight, cosmic_text::Weight::NORMAL);
     }
 
     #[derive(Debug)]
@@ -1384,7 +1425,7 @@ mod tests {
         let mut fonts = arabic_configuration().build().unwrap();
         let style = TextStyle::label();
         let attrs = fonts.font_selection.get_cosmic_attrs(&style.font);
-        let mut buffer = cosmic_text::Buffer::new(&mut fonts.font_system, style.to_metrics(1.0));
+        let mut buffer = cosmic_text::Buffer::new_empty(style.to_metrics(1.0));
         buffer.set_size(None, None);
         let text = "AB السَّلَامُ 12";
         buffer.set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
