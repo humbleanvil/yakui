@@ -320,19 +320,39 @@ impl Widget for RenderTextWidget {
                 }
             }
 
-            for run in buffer.layout_runs() {
+            let mut glyph_error = false;
+            'runs: for run in buffer.layout_runs() {
                 for glyph in run.glyphs {
-                    let render =
-                        text_global.get_glyph_render(ctx.paint, &mut fonts.font_system, glyph);
-                    paint_text(
-                        ctx.paint,
-                        inv_scale_factor,
-                        &run,
-                        glyph,
-                        render,
-                        layout_rect.pos(),
-                        self.style.color,
-                    );
+                    match text_global.get_glyph_render(ctx.paint, &mut fonts.font_system, glyph) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            glyph_error = true;
+                            break 'runs;
+                        }
+                    }
+                }
+            }
+
+            // Text is a single semantic value. If any raster cannot be safely
+            // represented this frame, omit the whole label instead of emitting
+            // a plausible but truncated number or identifier.
+            if !glyph_error {
+                for run in buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        if let Ok(Some(render)) =
+                            text_global.get_glyph_render(ctx.paint, &mut fonts.font_system, glyph)
+                        {
+                            paint_text(
+                                ctx.paint,
+                                inv_scale_factor,
+                                run.line_y,
+                                glyph,
+                                render,
+                                layout_rect.pos(),
+                                self.style.color,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -400,7 +420,7 @@ impl Widget for RenderTextWidget {
 fn paint_text(
     paint: &mut PaintDom,
     inv_scale_factor: f32,
-    run: &cosmic_text::LayoutRun,
+    line_y: f32,
     glyph: &cosmic_text::LayoutGlyph,
     render: GlyphRender,
     widget_pos: Vec2,
@@ -412,10 +432,7 @@ fn paint_text(
     let pos = Vec2::new(physical.x as f32, physical.y as f32);
 
     let mut rect = PaintRect::new(Rect::from_pos_size(
-        Vec2::new(
-            pos.x + render.offset.x,
-            pos.y - render.offset.y + run.line_y,
-        ) * inv_scale_factor
+        Vec2::new(pos.x + render.offset.x, pos.y - render.offset.y + line_y) * inv_scale_factor
             + widget_pos,
         Vec2::new(size.x, size.y) * inv_scale_factor,
     ));

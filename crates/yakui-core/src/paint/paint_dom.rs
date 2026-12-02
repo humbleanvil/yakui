@@ -36,6 +36,7 @@ pub struct PaintDom {
     unscaled_viewport: Rect,
     scale_factor: f32,
     limits: Option<PaintLimits>,
+    frame_id: u64,
 
     layers: PaintLayers,
     clip_stack: Vec<Rect>,
@@ -106,6 +107,7 @@ impl PaintDom {
             unscaled_viewport: Rect::ONE,
             scale_factor: 1.0,
             limits: None,
+            frame_id: 0,
 
             layers: PaintLayers::new(),
             clip_stack: Vec::new(),
@@ -132,8 +134,20 @@ impl PaintDom {
 
     /// Prepares the PaintDom to be updated for the frame.
     pub fn start(&mut self) {
+        self.frame_id = self
+            .frame_id
+            .checked_add(1)
+            .expect("paint frame id exhausted");
         self.textures_mut().texture_edits.clear();
         self.clip_stack.clear();
+    }
+
+    /// Returns the build-frame number for this paint DOM.
+    ///
+    /// The number advances in [`PaintDom::start`] and remains stable through
+    /// painting, including repeated calls to [`PaintDom::paint_all`].
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
     }
 
     /// Returns the size of the surface that is being painted onto.
