@@ -6,10 +6,10 @@ The `main` branch is the original imported reference; the studio's reviewed inte
 
 ## Authority and work ownership
 
-- Use the current [Eonwright UI-04 issue #86](https://github.com/humbleanvil/eonwright/issues/86) and its maintainer comments as the implementation scope. Read current Eonwright `AGENTS.md`, accepted UI-01/02/03 evidence, and actual source needed for the task. This file governs **this private Yakui repository**, not Havenmark gameplay.
+- Start from the maintainer-approved Linear task and its current comments. Linear owns delivery scope, authorization, dependencies and status. GitHub owns accepted source and private PR review evidence. Read current Eonwright `AGENTS.md`, the [delivery workflow](https://github.com/humbleanvil/eonwright/blob/main/docs/development/AGENT_WORKFLOW.md#delivery-authority-and-accepted-source), and the accepted evidence and source relevant to the task. This file governs **this private Yakui repository**, not Havenmark gameplay.
 - One accountable task owner, one isolated branch/worktree, one focused private PR targeting `eonwright`. Record the source baseline and changed paths. Do not self-approve, merge, dispatch agents or launch hosted CI without maintainer authorization.
 - **No upstream contributions or communication** without separate explicit maintainer approval. Do not open upstream issues/PRs, create a public fork, publish internal source or silently change the pinned upstream baseline.
-- A private Eonwright-owned source modification is authorized *only within UI-04's approved scope*. New general framework features, platform commitments or UI feature tracks need a distinct approved task.
+- Private Yakui source changes require explicit maintainer start approval and stay within the approved Linear task scope. New general framework features, platform commitments or UI feature tracks need a distinct approved task.
 - Changes to Eonwright's shared `Cargo.lock`, Yakui Git dependency/revision, renderer or Havenmark native UI must have one named integration owner and coordinate with active PRs. Do not edit unmerged H2 or graphics branches.
 
 ## Engineering boundaries
