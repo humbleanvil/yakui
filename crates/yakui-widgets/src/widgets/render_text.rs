@@ -97,6 +97,8 @@ pub struct RenderTextWidget {
     text: String,
     style: TextStyle,
     text_changed: Cell<bool>,
+    font_generation: Cell<u64>,
+    missing_font_set: Cell<bool>,
 
     max_size: Cell<Option<(Option<f32>, Option<f32>)>>,
     scale_factor: Cell<Option<f32>>,
@@ -143,6 +145,8 @@ impl Widget for RenderTextWidget {
             text: String::default(),
             style: TextStyle::default(),
             text_changed: Cell::new(true),
+            font_generation: Cell::new(0),
+            missing_font_set: Cell::new(false),
 
             max_size: Cell::default(),
             scale_factor: Cell::default(),
@@ -210,10 +214,20 @@ impl Widget for RenderTextWidget {
 
         let max_size = (max_width, max_height);
 
-        let fonts = ctx.dom.get_global_or_init(Fonts::default);
-
-        fonts.with_inner(|fonts| {
-            let text_changed = self.text_changed.take();
+        Fonts::with_build(ctx.dom, |fonts| {
+            let generation_changed =
+                self.font_generation.replace(fonts.generation) != fonts.generation;
+            let text_changed = self.text_changed.take() || generation_changed;
+            ctx.dom
+                .get_global_or_init(TextGlobalState::new)
+                .sync_font_generation(fonts.generation);
+            self.missing_font_set.set(fonts.face_count == 0);
+            if self.missing_font_set.get() {
+                self.measured_size.set(Vec2::ZERO);
+                self.physical_text_size.set(Vec2::ZERO);
+                self.text_size.set(Vec2::ZERO);
+                return Vec2::ZERO;
+            }
             let size_changed = self.max_size.get() != Some(max_size);
             let scale_changed = self.scale_factor.get() != Some(ctx.layout.scale_factor());
             let scroll_changed = self.scroll_changed.take();
@@ -297,16 +311,21 @@ impl Widget for RenderTextWidget {
     }
 
     fn paint(&self, ctx: PaintContext<'_>) {
-        let fonts = ctx.dom.get_global_or_init(Fonts::default);
         let layout_rect = ctx.layout.get(ctx.dom.current()).unwrap().rect;
 
+        if self.missing_font_set.get() {
+            if has_visible_text(&self.text) {
+                ctx.paint.report_text_refusal();
+            }
+            return;
+        }
         let buffer_ref = self.buffer.borrow();
         let Some(buffer) = buffer_ref.as_ref() else {
             return;
         };
 
         let inv_scale_factor = 1.0 / ctx.layout.scale_factor();
-        fonts.with_inner(|fonts| {
+        Fonts::with_active(ctx.dom, |fonts| {
             let text_global = ctx.dom.get_global_or_init(TextGlobalState::new);
 
             if let Some((start, end)) = self.props.selection {
@@ -331,6 +350,14 @@ impl Widget for RenderTextWidget {
             }
 
             let mut glyph_error = false;
+            let missing_glyph = buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter())
+                .any(|glyph| glyph.glyph_id == 0);
+            if missing_glyph {
+                ctx.paint.report_text_refusal();
+                return;
+            }
             'runs: for run in buffer.layout_runs() {
                 for glyph in run.glyphs {
                     match text_global.get_glyph_render(ctx.paint, &mut fonts.font_system, glyph) {
@@ -458,6 +485,20 @@ fn paint_text(
     rect.pipeline = Pipeline::Text;
 
     rect.add(paint);
+}
+
+fn has_visible_text(text: &str) -> bool {
+    text.chars()
+        .any(|character| !character.is_whitespace() && !is_default_ignorable(character))
+}
+
+fn is_default_ignorable(character: char) -> bool {
+    matches!(character as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5
+        | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF
+        | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
 /// Measures the width of a particular string of text, with the given max width and FontSystem.
@@ -635,6 +676,36 @@ mod tests {
         let result = paint_labels(&mut blank, &[" "]);
         assert!(!result.text_refused());
         assert!(text_draws(blank.paint_dom()).is_empty());
+
+        let mut ignorable = Yakui::new();
+        set_limit(&mut ignorable, 256);
+        let result = paint_labels(&mut ignorable, &["\u{200d}"]);
+        assert!(!result.text_refused());
+        assert!(text_draws(ignorable.paint_dom()).is_empty());
+    }
+
+    #[test]
+    fn missing_visible_coverage_refuses_the_whole_label_but_blank_text_succeeds() {
+        let mut missing = Yakui::new();
+        set_limit(&mut missing, 256);
+        let result = paint_labels(&mut missing, &["A\u{10ffff}W"]);
+        assert!(result.text_refused());
+        assert!(text_draws(missing.paint_dom()).is_empty());
+
+        let mut blank = Yakui::new();
+        set_limit(&mut blank, 256);
+        let result = paint_labels(&mut blank, &[" "]);
+        assert!(!result.text_refused());
+        assert!(text_draws(blank.paint_dom()).is_empty());
+
+        let mut cleared = Yakui::new();
+        Fonts::install(cleared.dom(), crate::font::FontConfiguration::new("en-US")).unwrap();
+        set_limit(&mut cleared, 256);
+        assert!(paint_labels(&mut cleared, &["A"]).text_refused());
+        assert!(text_draws(cleared.paint_dom()).is_empty());
+        let result = paint_labels(&mut cleared, &[" \t\u{200d}\u{2060}\u{fe0f}"]);
+        assert!(!result.text_refused());
+        assert!(text_draws(cleared.paint_dom()).is_empty());
     }
 
     #[test]

@@ -6,9 +6,6 @@ mod with_sdl3;
 mod with_winit;
 
 use std::fmt::Write;
-use std::sync::Arc;
-
-use yakui::cosmic_text::fontdb;
 use yakui::font::Fonts;
 use yakui::paint::TextureFilter;
 
@@ -48,13 +45,8 @@ fn run(body: impl ExampleBody) {
     let monkey_blurred = yak.add_texture(load_texture(MONKEY_BLURRED_PNG, TextureFilter::Linear));
     let brown_inlay = yak.add_texture(load_texture(BROWN_INLAY_PNG, TextureFilter::Nearest));
 
-    // Add a custom font for some of the examples.
-    let fonts = yak.dom().get_global_or_init(Fonts::default);
-
-    static HACK_REGULAR: &[u8] = include_bytes!("../assets/Hack-Regular.ttf");
-
-    fonts.load_font_source(fontdb::Source::Binary(Arc::from(&HACK_REGULAR)));
-    fonts.set_monospace_family("Hack");
+    Fonts::install(yak.dom(), common_font_configuration())
+        .expect("bundled example font configuration is valid");
 
     let state = ExampleState {
         time: 0.0,

@@ -364,6 +364,7 @@ impl TextAtlas {
 struct InnerTextState {
     atlas: TextAtlas,
     frame_id: Option<u64>,
+    font_generation: Option<u64>,
     rollover_pending: bool,
     texture_limit: Option<u32>,
     diagnosed: HashSet<AtlasError>,
@@ -373,6 +374,13 @@ impl InnerTextState {
     fn fonts_changed(&mut self) {
         self.atlas.fonts_changed();
         self.rollover_pending = true;
+    }
+
+    fn sync_font_generation(&mut self, generation: u64) {
+        if self.font_generation != Some(generation) {
+            self.fonts_changed();
+            self.font_generation = Some(generation);
+        }
     }
 
     fn advance_frame(&mut self, paint: &mut PaintDom) {
@@ -422,9 +430,8 @@ pub struct TextGlobalState {
 }
 
 impl TextGlobalState {
-    /// This function should be called whenever there's a change to the fonts loaded.
-    pub fn fonts_changed(&self) {
-        self.inner.borrow_mut().fonts_changed()
+    pub(crate) fn sync_font_generation(&self, generation: u64) {
+        self.inner.borrow_mut().sync_font_generation(generation)
     }
 
     pub(crate) fn get_glyph_render(
@@ -438,11 +445,12 @@ impl TextGlobalState {
             .get_glyph_render(paint, font_system, glyph)
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Rc::new(std::cell::RefCell::new(InnerTextState {
                 atlas: TextAtlas::new(),
                 frame_id: None,
+                font_generation: None,
                 rollover_pending: false,
                 texture_limit: None,
                 diagnosed: HashSet::new(),
@@ -719,6 +727,7 @@ mod tests {
         let mut state = InnerTextState {
             atlas: TextAtlas::with_budget(MAX_ATLAS_BYTES, 1),
             frame_id: Some(paint.frame_id()),
+            font_generation: None,
             rollover_pending: false,
             texture_limit: Some(PAGE_SIZE),
             diagnosed: HashSet::new(),
@@ -787,6 +796,7 @@ mod tests {
         let mut state = InnerTextState {
             atlas: TextAtlas::with_budget(64, 8),
             frame_id: Some(paint.frame_id()),
+            font_generation: None,
             rollover_pending: false,
             texture_limit: paint.limits().map(|limits| limits.max_texture_size_2d),
             diagnosed: HashSet::new(),
@@ -859,6 +869,7 @@ mod tests {
         let mut state = InnerTextState {
             atlas: TextAtlas::with_budget(16, 8),
             frame_id: Some(paint.frame_id()),
+            font_generation: None,
             rollover_pending: false,
             texture_limit: Some(4),
             diagnosed: HashSet::new(),
