@@ -379,25 +379,23 @@ impl InputState {
             Event::TextPreedit(text, position) => self.text_preedit(dom, layout, text, position),
             Event::TextCommit(text) => {
                 let owner = self.composition.replace(Composition::Idle);
-                if matches!(owner, Composition::Idle)
-                    || matches!(owner, Composition::Active(id) if self.focus() == Some(id) && self.allows(id))
-                {
-                    let target = self.focus();
-                    if matches!(owner, Composition::Active(_)) {
+                let target = match owner {
+                    Composition::Idle => self.focus(),
+                    Composition::Active(id) if self.focus() == Some(id) && self.allows(id) => {
                         self.text_preedit(dom, layout, String::new(), None);
+                        Some(id)
                     }
-                    let mut response = EventResponse::Bubble;
-                    for c in text.chars() {
-                        if self.focus() != target {
-                            break;
-                        }
-                        if self.text_input(dom, layout, c) == EventResponse::Sink {
-                            response = EventResponse::Sink;
-                        }
+                    Composition::Active(_) | Composition::Cancelled => None,
+                };
+                match (owner, target) {
+                    (Composition::Idle, Some(target)) => {
+                        self.text_commit(dom, layout, target, text)
                     }
-                    response
-                } else {
-                    EventResponse::Sink
+                    (Composition::Idle, None) => EventResponse::Bubble,
+                    (_, Some(target)) if self.focus() == Some(target) && self.allows(target) => {
+                        self.text_commit(dom, layout, target, text)
+                    }
+                    _ => EventResponse::Sink,
                 }
             }
             Event::RequestFocus(id) => {
@@ -668,14 +666,24 @@ impl InputState {
         text: String,
         position: Option<(usize, usize)>,
     ) -> EventResponse {
-        if !text.is_empty() {
-            self.composition
-                .set(match self.focus().filter(|id| self.allows(*id)) {
-                    Some(id) => Composition::Active(id),
-                    None => Composition::Cancelled,
-                });
-        }
-        if let Some(id) = self.focus() {
+        let target = if !text.is_empty() {
+            let owner = self.focus().filter(|id| self.allows(*id));
+            self.composition.set(match owner {
+                Some(id) => Composition::Active(id),
+                None => Composition::Cancelled,
+            });
+            owner
+        } else {
+            match self.composition.get() {
+                Composition::Cancelled => return EventResponse::Sink,
+                Composition::Active(owner) if self.focus() == Some(owner) && self.allows(owner) => {
+                    Some(owner)
+                }
+                Composition::Active(_) => return EventResponse::Sink,
+                Composition::Idle => self.focus(),
+            }
+        };
+        if let Some(id) = target {
             let Some(layout_node) = layout.get(id) else {
                 return EventResponse::Bubble;
             };
@@ -714,6 +722,46 @@ impl InputState {
         }
 
         EventResponse::Bubble
+    }
+
+    fn text_commit(
+        &self,
+        dom: &Dom,
+        layout: &LayoutDom,
+        target: WidgetId,
+        text: String,
+    ) -> EventResponse {
+        let Some(layout_node) = layout.get(target) else {
+            return EventResponse::Bubble;
+        };
+        if !layout_node
+            .event_interest
+            .contains(EventInterest::FOCUSED_KEYBOARD)
+        {
+            return EventResponse::Bubble;
+        }
+
+        if !layout_node
+            .event_interest
+            .contains(EventInterest::TEXT_COMMIT)
+        {
+            let mut response = EventResponse::Bubble;
+            for c in text.chars() {
+                if self.focus() != Some(target) || !self.allows(target) {
+                    break;
+                }
+                if self.text_input(dom, layout, c) == EventResponse::Sink {
+                    response = EventResponse::Sink;
+                }
+            }
+            return response;
+        }
+
+        let Some(mut node) = dom.get_mut(target) else {
+            return EventResponse::Bubble;
+        };
+        let event = WidgetEvent::TextCommit(text);
+        self.fire_event(dom, layout, target, &mut node, &event)
     }
 
     fn send_button_change(

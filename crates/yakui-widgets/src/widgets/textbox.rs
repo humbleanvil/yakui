@@ -119,27 +119,33 @@ pub struct TextBoxWidget {
     lost_focus: bool,
     drag: DragState,
 
-    preedit_text: String,
     preedit_cursor: Option<cosmic_text::Cursor>,
     preedit_cursor_end: Option<cosmic_text::Cursor>,
+    preedit_visible: bool,
+    preedit_caret_visible: bool,
+    preedit_original_cursor: cosmic_text::Cursor,
+    preedit_selection: cosmic_text::Selection,
+    preedit_replaced_text: Option<String>,
+    preedit_selection_restored: bool,
 
     render_text_id: Option<WidgetId>,
     render_text_response: Cell<RenderTextResponse>,
 
     cosmic_editor: RefCell<Option<cosmic_text::Editor<'static>>>,
-    is_textbox_empty: bool,
     size_changed: Cell<bool>,
     scroll_changed: Cell<bool>,
     text_changed: Cell<bool>,
     /// Whether the editor has an edit that has not yet been returned to the caller.
     /// An actual caller replacement takes precedence over that pending edit.
     text_changed_by_cosmic: Cell<bool>,
+    presentation_changed: Cell<bool>,
     retire_composition: Cell<bool>,
 }
 
 pub struct TextBoxResponse {
-    /// If the contents of the textbox are different than what was passed into
-    /// props, contains the new string.
+    /// If committed contents differ from the string passed into `show`,
+    /// contains the new committed value. Active input-method preedit is rendered
+    /// by the textbox but never included here until a commit event arrives.
     pub text: Option<String>,
 
     /// Whether or not the textbox is currently active (i.e. focused by the user).
@@ -154,20 +160,152 @@ pub struct TextBoxResponse {
 }
 
 impl TextBoxWidget {
-    fn clear_preedit(&mut self) {
-        if let Some(cursor) = self.preedit_cursor.take() {
+    fn clear_preedit(&mut self, restore_selection: bool) {
+        if let Some(cursor) = self.preedit_cursor {
             let mut editor_ref = self.cosmic_editor.borrow_mut();
             let editor = editor_ref.as_mut().unwrap();
+            editor.set_selection(cosmic_text::Selection::None);
             if let Some(end) = self.preedit_cursor_end.take() {
                 if cursor < end {
                     editor.delete_range(cursor, end);
+                    self.presentation_changed.set(true);
                 }
             }
             editor.set_cursor(cursor);
-            self.preedit_text.clear();
-            self.text_changed_by_cosmic.set(true);
+            if restore_selection {
+                if !self.preedit_selection_restored {
+                    if let Some(replaced) = self.preedit_replaced_text.as_deref() {
+                        editor.insert_string(replaced, None);
+                    }
+                }
+                editor.set_cursor(self.preedit_original_cursor);
+                editor.set_selection(self.preedit_selection);
+                self.preedit_selection_restored = true;
+            }
+        }
+        self.preedit_visible = false;
+        self.preedit_caret_visible = false;
+    }
+
+    fn retire_preedit(&mut self) {
+        self.clear_preedit(true);
+        self.preedit_cursor = None;
+        self.preedit_cursor_end = None;
+        self.preedit_visible = false;
+        self.preedit_caret_visible = false;
+        self.preedit_replaced_text = None;
+        self.preedit_selection_restored = false;
+    }
+
+    fn finish_preedit(&mut self) {
+        if self.preedit_cursor.is_some() && !self.preedit_selection_restored {
+            self.clear_preedit(false);
+        }
+        self.preedit_cursor = None;
+        self.preedit_cursor_end = None;
+        self.preedit_replaced_text = None;
+        self.preedit_selection_restored = false;
+    }
+}
+
+fn utf8_boundary_at_or_before(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn preedit_cursor_at_byte(
+    text: &str,
+    base: cosmic_text::Cursor,
+    index: usize,
+) -> cosmic_text::Cursor {
+    let index = utf8_boundary_at_or_before(text, index);
+    let lines = cosmic_text::LineIter::new(text).collect::<Vec<_>>();
+    let mut mapped = None;
+    for (line, (range, ending)) in lines.iter().enumerate() {
+        if index <= range.end {
+            mapped = Some((line, index - range.start));
+            break;
+        }
+        let line_end = range.end + ending.as_str().len();
+        if index < line_end {
+            mapped = Some((line, range.len()));
+            break;
+        }
+        if index == line_end {
+            mapped = Some((line + 1, 0));
+            break;
         }
     }
+    let (line_delta, line_index) = mapped.unwrap_or_else(|| {
+        lines.last().map_or((0, index), |(range, _)| {
+            (lines.len() - 1, index - range.start)
+        })
+    });
+    cosmic_text::Cursor {
+        line: base.line + line_delta,
+        index: if line_delta == 0 {
+            base.index + line_index
+        } else {
+            line_index
+        },
+        ..base
+    }
+}
+
+fn presentation_cursor(
+    cursor: cosmic_text::Cursor,
+    preedit_visible: bool,
+    preedit_caret_visible: bool,
+) -> Option<cosmic_text::Cursor> {
+    if preedit_visible && !preedit_caret_visible {
+        None
+    } else {
+        Some(cursor)
+    }
+}
+
+fn committed_text(
+    editor: &cosmic_text::Editor<'_>,
+    preedit_start: Option<cosmic_text::Cursor>,
+    preedit_end: Option<cosmic_text::Cursor>,
+    replaced_text: Option<&str>,
+) -> String {
+    let mut text = editor.with_buffer(|buffer| {
+        buffer
+            .lines
+            .iter()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    if let (Some(start), Some(end)) = (preedit_start, preedit_end) {
+        if start.line <= end.line {
+            let line_starts = text
+                .match_indices('\n')
+                .map(|(index, _)| index + 1)
+                .collect::<Vec<_>>();
+            let byte_index = |cursor: cosmic_text::Cursor| {
+                let line_start = if cursor.line == 0 {
+                    0
+                } else {
+                    *line_starts.get(cursor.line - 1).unwrap_or(&text.len())
+                };
+                let line_end = text[line_start..]
+                    .find('\n')
+                    .map_or(text.len(), |offset| line_start + offset);
+                line_start + utf8_boundary_at_or_before(&text[line_start..line_end], cursor.index)
+            };
+            let start_index = byte_index(start);
+            let end_index = byte_index(end);
+            if start_index <= end_index && end_index <= text.len() {
+                text.replace_range(start_index..end_index, replaced_text.unwrap_or_default());
+            }
+        }
+    }
+    text
 }
 
 impl Widget for TextBoxWidget {
@@ -184,19 +322,24 @@ impl Widget for TextBoxWidget {
             lost_focus: false,
             drag: DragState::None,
 
-            preedit_text: String::new(),
             preedit_cursor: None,
             preedit_cursor_end: None,
+            preedit_visible: false,
+            preedit_caret_visible: false,
+            preedit_original_cursor: cosmic_text::Cursor::default(),
+            preedit_selection: cosmic_text::Selection::None,
+            preedit_replaced_text: None,
+            preedit_selection_restored: false,
 
             render_text_id: None,
             render_text_response: Cell::new(RenderTextResponse::default()),
 
             cosmic_editor: RefCell::new(None),
-            is_textbox_empty: true,
             size_changed: Cell::new(true),
             scroll_changed: Cell::new(false),
             text_changed: Cell::new(true),
             text_changed_by_cosmic: Cell::new(false),
+            presentation_changed: Cell::new(false),
             retire_composition: Cell::new(false),
         }
     }
@@ -217,8 +360,13 @@ impl Widget for TextBoxWidget {
             self.text_changed_by_cosmic.set(false);
         }
         let text_changed_by_cosmic = self.text_changed_by_cosmic.take();
-        self.text_changed
-            .set(text_replaced_by_caller || editor_style_changed || text_changed_by_cosmic);
+        let presentation_changed = self.presentation_changed.take();
+        self.text_changed.set(
+            text_replaced_by_caller
+                || editor_style_changed
+                || text_changed_by_cosmic
+                || presentation_changed,
+        );
 
         if text_replaced_by_caller {
             self.retire_composition.set(true);
@@ -263,9 +411,12 @@ impl Widget for TextBoxWidget {
             if text_replaced_by_caller {
                 // Caller replacement retires any outstanding composition range. Its
                 // later cancellation must not apply indices from the old contents.
-                self.preedit_text.clear();
                 self.preedit_cursor = None;
                 self.preedit_cursor_end = None;
+                self.preedit_visible = false;
+                self.preedit_caret_visible = false;
+                self.preedit_replaced_text = None;
+                self.preedit_selection_restored = false;
 
                 editor.set_cursor(cosmic_text::Cursor::new(0, 0));
                 editor.set_selection(cosmic_text::Selection::None);
@@ -302,13 +453,6 @@ impl Widget for TextBoxWidget {
                 });
             }
 
-            if text_replaced_by_caller || text_changed_by_cosmic {
-                editor.with_buffer(|buffer| {
-                    self.is_textbox_empty = !(buffer.lines.len() > 1
-                        || buffer.lines.iter().any(|v| !v.text().is_empty()));
-                });
-            }
-
             if scroll_changed || size_changed {
                 // TODO: Madeline Sparkles: this entire thing shouldn't be needed but there's a bug in cosmic-text.
                 editor.with_buffer_mut(|buffer| {
@@ -329,24 +473,35 @@ impl Widget for TextBoxWidget {
         });
 
         if text_changed_by_cosmic {
-            self.text = editor.with_buffer(|buffer| {
+            self.text = committed_text(
+                editor,
+                self.preedit_cursor,
+                self.preedit_cursor_end,
+                self.preedit_replaced_text.as_deref(),
+            );
+        }
+
+        let display_text = self.preedit_visible.then(|| {
+            editor.with_buffer(|buffer| {
                 buffer
                     .lines
                     .iter()
-                    .map(|v| v.text())
+                    .map(|line| line.text())
                     .collect::<Vec<_>>()
                     .join("\n")
-            });
-        }
+            })
+        });
+        let displayed = display_text.as_deref().unwrap_or(&self.text);
+        let is_empty = displayed.is_empty();
 
         pad(self.props.padding, || {
-            let text = if self.is_textbox_empty {
+            let text = if is_empty {
                 &self.props.placeholder
             } else {
-                self.text.as_str()
+                displayed
             };
 
-            let style = if self.is_textbox_empty {
+            let style = if is_empty {
                 &self.props.placeholder_style
             } else {
                 &self.props.style
@@ -360,7 +515,8 @@ impl Widget for TextBoxWidget {
                 let cursor = editor.cursor();
                 let selection = editor.selection_bounds();
 
-                render_text.cursor = Some(cursor);
+                render_text.cursor =
+                    presentation_cursor(cursor, self.preedit_visible, self.preedit_caret_visible);
                 render_text.selection = selection;
                 render_text.preedit_cursor = self.preedit_cursor;
                 render_text.preedit_cursor_end = self.preedit_cursor_end;
@@ -496,18 +652,77 @@ impl Widget for TextBoxWidget {
             | EventInterest::MOUSE_OUTSIDE
             | EventInterest::MOUSE_MOVE
             | EventInterest::FOCUSED_KEYBOARD
+            | EventInterest::TEXT_COMMIT
     }
 
     fn event(&mut self, ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
         if matches!(event, WidgetEvent::InputCancelled) {
             self.drag = DragState::None;
             self.activated = false;
-            self.clear_preedit();
+            self.retire_preedit();
             return EventResponse::Bubble;
         }
         if matches!(event, WidgetEvent::TextPreedit(text, _) if text.is_empty()) {
-            self.clear_preedit();
+            self.clear_preedit(true);
             return EventResponse::Sink;
+        }
+        if let WidgetEvent::TextCommit(text) = event {
+            self.finish_preedit();
+            let committed = text
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>();
+            if !committed.is_empty() {
+                let mut editor_ref = self.cosmic_editor.borrow_mut();
+                let editor = editor_ref.as_mut().unwrap();
+                editor.insert_string(&committed, None);
+                self.text_changed_by_cosmic.set(true);
+                self.presentation_changed.set(true);
+                self.scroll_changed.set(true);
+            }
+            return EventResponse::Sink;
+        }
+        if let WidgetEvent::TextInput(character, modifiers) = event {
+            let admissible_edit = !character.is_control() && !modifiers.ctrl() && !modifiers.meta();
+            if admissible_edit && self.preedit_cursor.is_some() {
+                self.retire_preedit();
+                ctx.input.retire_composition(ctx.dom.current());
+            }
+        }
+        if let WidgetEvent::KeyChanged {
+            key,
+            down,
+            repeat,
+            modifiers,
+        } = event
+        {
+            if *down
+                && *repeat
+                && self.preedit_cursor.is_some()
+                && self.props.inline_edit
+                && !(self.props.multiline && modifiers.shift())
+                && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+            {
+                return EventResponse::Sink;
+            }
+
+            if *down && self.preedit_cursor.is_some() {
+                if self.preedit_visible {
+                    match key {
+                        KeyCode::Tab => return EventResponse::Bubble,
+                        KeyCode::Enter | KeyCode::NumpadEnter => return EventResponse::Sink,
+                        _ => return EventResponse::Sink,
+                    }
+                }
+                self.retire_preedit();
+                ctx.input.retire_composition(ctx.dom.current());
+            }
+        }
+        if matches!(event, WidgetEvent::MouseButtonChanged { down: true, .. })
+            && self.preedit_cursor.is_some()
+        {
+            self.retire_preedit();
+            ctx.input.retire_composition(ctx.dom.current());
         }
         let fonts = ctx.dom.get_global_or_init(Fonts::default);
         let mut editor_ref = self.cosmic_editor.borrow_mut();
@@ -635,10 +850,11 @@ impl Widget for TextBoxWidget {
             WidgetEvent::KeyChanged {
                 key,
                 down,
+                repeat,
                 modifiers,
                 ..
             } => {
-                if !down || self.preedit_cursor.is_some() {
+                if !down {
                     return EventResponse::Bubble;
                 }
 
@@ -764,7 +980,7 @@ impl Widget for TextBoxWidget {
                             if self.props.multiline && modifiers.shift() {
                                 action = Some(cosmic_text::Action::Enter);
                                 self.text_changed_by_cosmic.set(true);
-                            } else {
+                            } else if !repeat {
                                 self.activated = true;
                                 self.active = false;
                                 if ctx.input.focus() == Some(ctx.dom.current()) {
@@ -920,35 +1136,50 @@ impl Widget for TextBoxWidget {
                 EventResponse::Sink
             }
             WidgetEvent::TextPreedit(text, position) => {
-                if *text != self.preedit_text {
-                    if self.preedit_cursor.is_none() {
-                        self.preedit_cursor = Some(editor.cursor());
+                if self.preedit_cursor.is_none() {
+                    let original_cursor = editor.cursor();
+                    let selection = editor.selection();
+                    let (start, _) = editor
+                        .selection_bounds()
+                        .unwrap_or((original_cursor, original_cursor));
+                    self.preedit_original_cursor = original_cursor;
+                    self.preedit_selection = selection;
+                    self.preedit_cursor = Some(start);
+                    self.preedit_replaced_text = editor.copy_selection();
+                    self.preedit_selection_restored = false;
+                    editor.delete_selection();
+                    editor.set_cursor(start);
+                } else if self.preedit_selection_restored {
+                    editor.set_selection(self.preedit_selection);
+                    editor.delete_selection();
+                    if let Some(cursor) = self.preedit_cursor {
+                        editor.set_cursor(cursor);
                     }
-
-                    let preedit_cursor = self.preedit_cursor.unwrap();
-
-                    editor.set_selection(cosmic_text::Selection::None);
-                    if let Some(preedit_cursor_end) = self.preedit_cursor_end {
-                        if preedit_cursor < preedit_cursor_end {
-                            editor.delete_range(preedit_cursor, preedit_cursor_end);
-                            editor.set_cursor(preedit_cursor);
-                        }
-                    }
-                    editor.insert_string(text, None);
-                    self.preedit_cursor_end = Some(editor.cursor());
-
-                    self.preedit_text = text.clone();
-
-                    self.text_changed_by_cosmic.set(true);
+                    self.preedit_selection_restored = false;
                 }
 
-                if let Some(cursor) = self.preedit_cursor {
-                    if let &Some((_start, end)) = position {
-                        editor.set_cursor(cosmic_text::Cursor {
-                            index: cursor.index + end,
-                            ..cursor
-                        });
+                let preedit_cursor = self.preedit_cursor.unwrap();
+                editor.set_selection(cosmic_text::Selection::None);
+                if let Some(preedit_cursor_end) = self.preedit_cursor_end.take() {
+                    if preedit_cursor < preedit_cursor_end {
+                        editor.delete_range(preedit_cursor, preedit_cursor_end);
+                        editor.set_cursor(preedit_cursor);
                     }
+                }
+                editor.insert_string(text, None);
+                self.preedit_cursor_end = Some(editor.cursor());
+                self.preedit_visible = true;
+                self.preedit_caret_visible = position.is_some();
+                self.presentation_changed.set(true);
+                if let (Some(cursor), Some((start, end))) = (self.preedit_cursor, position) {
+                    let selection_start = preedit_cursor_at_byte(text, cursor, *start);
+                    let selection_end = preedit_cursor_at_byte(text, cursor, *end);
+                    if selection_start != selection_end {
+                        editor.set_selection(cosmic_text::Selection::Normal(selection_start));
+                    } else {
+                        editor.set_selection(cosmic_text::Selection::None);
+                    }
+                    editor.set_cursor(selection_end);
                 }
 
                 EventResponse::Sink
@@ -979,5 +1210,35 @@ fn main_modifier(modifiers: &Modifiers) -> bool {
         modifiers.meta()
     } else {
         modifiers.ctrl()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preedit_cursor_at_byte, presentation_cursor, utf8_boundary_at_or_before};
+    use cosmic_text::Cursor;
+
+    #[test]
+    fn preedit_positions_clamp_to_utf8_boundaries_and_cosmic_line_endings() {
+        let base = Cursor::new(2, 7);
+        assert_eq!(utf8_boundary_at_or_before("é", 1), 0);
+        assert_eq!(preedit_cursor_at_byte("é\r\n中", base, 1), base);
+        assert_eq!(
+            preedit_cursor_at_byte("é\r\n中", base, 4),
+            Cursor::new(3, 0)
+        );
+        assert_eq!(
+            preedit_cursor_at_byte("é\r\n中", base, 6),
+            Cursor::new(3, 0),
+            "a midpoint inside the next multibyte character clamps safely"
+        );
+    }
+
+    #[test]
+    fn missing_preedit_caret_hides_the_rendered_caret() {
+        let cursor = Cursor::new(0, 3);
+        assert_eq!(presentation_cursor(cursor, true, false), None);
+        assert_eq!(presentation_cursor(cursor, true, true), Some(cursor));
+        assert_eq!(presentation_cursor(cursor, false, false), Some(cursor));
     }
 }
