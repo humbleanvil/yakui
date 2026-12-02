@@ -132,6 +132,7 @@ pub struct TextBoxWidget {
     render_text_response: Cell<RenderTextResponse>,
 
     cosmic_editor: RefCell<Option<cosmic_text::Editor<'static>>>,
+    font_generation: u64,
     size_changed: Cell<bool>,
     scroll_changed: Cell<bool>,
     text_changed: Cell<bool>,
@@ -335,6 +336,7 @@ impl Widget for TextBoxWidget {
             render_text_response: Cell::new(RenderTextResponse::default()),
 
             cosmic_editor: RefCell::new(None),
+            font_generation: 0,
             size_changed: Cell::new(true),
             scroll_changed: Cell::new(false),
             text_changed: Cell::new(true),
@@ -349,8 +351,12 @@ impl Widget for TextBoxWidget {
     }
 
     fn update(&mut self, (props, text): Self::Props<'_>) -> Self::Response {
+        let dom = context::dom();
+        let font_generation = Fonts::with_build(&dom, |fonts| fonts.generation);
+        let font_generation_changed = self.font_generation != font_generation;
+        self.font_generation = font_generation;
         let text_replaced_by_caller = self.cosmic_editor.borrow().is_none() || text != self.text;
-        let font_changed = props.style.font != self.props.style.font;
+        let font_changed = font_generation_changed || props.style.font != self.props.style.font;
         let align_changed = props.style.align != self.props.style.align;
         let editor_style_changed = font_changed || align_changed;
         let layout_style_changed = editor_style_changed
@@ -377,22 +383,15 @@ impl Widget for TextBoxWidget {
             self.text = text.to_string();
         }
 
-        let fonts = context::dom().get_global_or_init(Fonts::default);
-        fonts.with_inner(|fonts| {
-            if self.cosmic_editor.borrow().is_none() {
-                self.cosmic_editor.replace(Some(cosmic_text::Editor::new(
-                    cosmic_text::BufferRef::Owned(cosmic_text::Buffer::new(
-                        &mut fonts.font_system,
-                        // dummy value, updated during layout
-                        // this is really just to make sure `editor` exists when we set the text a few lines later
-                        cosmic_text::Metrics {
-                            font_size: 1.0,
-                            line_height: 1.0,
-                        },
-                    )),
-                )));
-            }
-        });
+        if self.cosmic_editor.borrow().is_none() {
+            let metrics = cosmic_text::Metrics {
+                font_size: 1.0,
+                line_height: 1.0,
+            };
+            self.cosmic_editor.replace(Some(cosmic_text::Editor::new(
+                cosmic_text::BufferRef::Owned(cosmic_text::Buffer::new_empty(metrics)),
+            )));
+        }
 
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
@@ -407,7 +406,7 @@ impl Widget for TextBoxWidget {
 
         let mut new_scroll = None;
 
-        fonts.with_inner(|fonts| {
+        Fonts::with_build(&dom, |fonts| {
             if text_replaced_by_caller {
                 // Caller replacement retires any outstanding composition range. Its
                 // later cancellation must not apply indices from the old contents.
@@ -425,7 +424,7 @@ impl Widget for TextBoxWidget {
                         &self.text,
                         &fonts
                             .font_selection
-                            .get_cosmic_attrs(&self.props.style.font),
+                            .get_cosmic_attrs_for_system(&self.props.style.font),
                         cosmic_text::Shaping::Advanced,
                         None,
                     );
@@ -434,15 +433,31 @@ impl Widget for TextBoxWidget {
                     &mut fonts.font_system,
                     cosmic_text::Action::Motion(cosmic_text::Motion::BufferEnd),
                 );
-            } else if font_changed {
+            } else if font_changed && fonts.face_count > 0 {
                 let attrs = fonts
                     .font_selection
-                    .get_cosmic_attrs(&self.props.style.font);
-                editor.with_buffer_mut(|buffer| {
-                    for line in buffer.lines.iter_mut() {
-                        line.set_attrs_list(cosmic_text::AttrsList::new(&attrs));
-                    }
+                    .get_cosmic_attrs_for_system(&self.props.style.font);
+                let cursor = editor.cursor();
+                let selection = editor.selection();
+                let scroll = editor.with_buffer(|buffer| buffer.scroll());
+                let text = editor.with_buffer(|buffer| {
+                    buffer
+                        .lines
+                        .iter()
+                        .map(|line| format!("{}{}", line.text(), line.ending().as_str()))
+                        .collect::<String>()
                 });
+                editor.with_buffer_mut(|buffer| {
+                    buffer.set_text(
+                        &text,
+                        &attrs,
+                        cosmic_text::Shaping::Advanced,
+                        self.props.style.align.into(),
+                    );
+                    buffer.set_scroll(scroll);
+                });
+                editor.set_cursor(cursor);
+                editor.set_selection(selection);
             }
 
             if text_replaced_by_caller || align_changed || text_changed_by_cosmic {
@@ -590,8 +605,7 @@ impl Widget for TextBoxWidget {
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
-        let fonts = dom.get_global_or_init(Fonts::default);
-        fonts.with_inner(|fonts| {
+        Fonts::with_build(dom, |fonts| {
             let scroll = editor.with_buffer(|buffer| buffer.scroll());
 
             if size_changed {
@@ -611,7 +625,7 @@ impl Widget for TextBoxWidget {
                 }
             }
 
-            if size_changed || text_changed || scroll_changed {
+            if fonts.face_count > 0 && (size_changed || text_changed || scroll_changed) {
                 editor.shape_as_needed(&mut fonts.font_system, text_changed);
             }
 
@@ -656,6 +670,20 @@ impl Widget for TextBoxWidget {
     }
 
     fn event(&mut self, ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
+        let fonts_empty = Fonts::with_active(ctx.dom, |fonts| fonts.face_count == 0);
+        let allowed_without_fonts = matches!(
+            event,
+            WidgetEvent::FocusChanged { .. }
+                | WidgetEvent::InputCancelled
+                | WidgetEvent::TextCommit(_)
+                | WidgetEvent::KeyChanged {
+                    key: KeyCode::Tab,
+                    ..
+                }
+        ) || matches!(event, WidgetEvent::TextPreedit(text, _) if text.is_empty());
+        if fonts_empty && !allowed_without_fonts {
+            return EventResponse::Sink;
+        }
         if matches!(event, WidgetEvent::InputCancelled) {
             self.drag = DragState::None;
             self.activated = false;
@@ -724,7 +752,6 @@ impl Widget for TextBoxWidget {
             self.retire_preedit();
             ctx.input.retire_composition(ctx.dom.current());
         }
-        let fonts = ctx.dom.get_global_or_init(Fonts::default);
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
@@ -743,7 +770,7 @@ impl Widget for TextBoxWidget {
                 delta,
                 modifiers: _,
             } => {
-                fonts.with_inner(|fonts| {
+                Fonts::with_active(ctx.dom, |fonts| {
                     editor.action(
                         &mut fonts.font_system,
                         cosmic_text::Action::Scroll { pixels: delta.y },
@@ -766,7 +793,7 @@ impl Widget for TextBoxWidget {
                             position - (layout.rect.pos() + self.props.padding.offset());
                         let text_pos = (relative_pos * scale_factor).round().as_ivec2();
 
-                        fonts.with_inner(|fonts| {
+                        Fonts::with_active(ctx.dom, |fonts| {
                             editor.action(
                                 &mut fonts.font_system,
                                 cosmic_text::Action::Drag {
@@ -797,7 +824,7 @@ impl Widget for TextBoxWidget {
                     let relative_pos = position - (layout.rect.pos() + self.props.padding.offset());
                     let text_pos = (relative_pos * scale_factor).round().as_ivec2();
 
-                    fonts.with_inner(|fonts| {
+                    Fonts::with_active(ctx.dom, |fonts| {
                         if *inside && *down {
                             if self.drag == DragState::None {
                                 self.drag = DragState::DragStart;
@@ -994,7 +1021,7 @@ impl Widget for TextBoxWidget {
                     }
 
                     KeyCode::KeyA if main_modifier(modifiers) => {
-                        fonts.with_inner(|fonts| {
+                        Fonts::with_active(ctx.dom, |fonts| {
                             editor.action(
                                 &mut fonts.font_system,
                                 cosmic_text::Action::Motion(cosmic_text::Motion::BufferStart),
@@ -1049,7 +1076,7 @@ impl Widget for TextBoxWidget {
                                 {
                                     action = None;
 
-                                    fonts.with_inner(|fonts| {
+                                    Fonts::with_active(ctx.dom, |fonts| {
                                         editor.action(
                                             &mut fonts.font_system,
                                             cosmic_text::Action::Motion(
@@ -1088,7 +1115,7 @@ impl Widget for TextBoxWidget {
                                 {
                                     action = None;
 
-                                    fonts.with_inner(|fonts| {
+                                    Fonts::with_active(ctx.dom, |fonts| {
                                         editor.action(
                                             &mut fonts.font_system,
                                             cosmic_text::Action::Motion(
@@ -1128,7 +1155,7 @@ impl Widget for TextBoxWidget {
                 }
 
                 if let Some(action) = action {
-                    fonts.with_inner(|fonts| {
+                    Fonts::with_active(ctx.dom, |fonts| {
                         editor.action(&mut fonts.font_system, action);
                     });
                 }
@@ -1190,7 +1217,7 @@ impl Widget for TextBoxWidget {
                 }
 
                 if !modifiers.ctrl() && !modifiers.meta() {
-                    fonts.with_inner(|fonts| {
+                    Fonts::with_active(ctx.dom, |fonts| {
                         editor.action(&mut fonts.font_system, cosmic_text::Action::Insert(*c));
                         self.text_changed_by_cosmic.set(true);
                     });

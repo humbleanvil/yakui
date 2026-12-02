@@ -42,6 +42,7 @@ impl Yakui {
         log::debug!("State::handle_event({event:?})");
 
         context::bind_dom(&self.dom);
+        self.dom.begin_input_phase();
 
         if let Event::ViewportChanged(viewport) = &event {
             self.layout.set_unscaled_viewport(*viewport);
@@ -49,6 +50,7 @@ impl Yakui {
 
         let response = self.input.handle_event(&self.dom, &self.layout, event);
 
+        self.dom.finish_input_phase();
         context::unbind_dom();
         response == EventResponse::Sink
     }
@@ -81,7 +83,9 @@ impl Yakui {
     /// Scoped input is consumed even outside the root's rectangle.
     pub fn set_input_scope(&mut self, root: Option<WidgetId>) -> Result<(), InvalidInputScope> {
         context::bind_dom(&self.dom);
+        self.dom.begin_input_phase();
         let result = self.input.set_input_scope(&self.dom, &self.layout, root);
+        self.dom.finish_input_phase();
         context::unbind_dom();
         result
     }
@@ -130,7 +134,10 @@ impl Yakui {
     /// When finished, call [`Dom::finish`].
     pub fn start(&mut self) {
         self.dom.start();
+        self.dom.begin_input_phase();
         self.input.start(&self.dom, &self.layout);
+        self.dom.finish_input_phase();
+        self.dom.begin_widget_build();
         self.paint.start();
 
         context::bind_dom(&self.dom);
@@ -146,12 +153,17 @@ impl Yakui {
         self.dom.finish();
         self.layout.sync_removals(&self.dom.removed_nodes());
         context::bind_dom(&self.dom);
+        self.dom.begin_input_phase();
         self.input.sync_scope(&self.dom, &self.layout);
+        self.dom.finish_input_phase();
         context::unbind_dom();
         self.layout
             .calculate_all(&self.dom, &self.input, &self.paint);
         context::bind_dom(&self.dom);
+        self.dom.begin_input_phase();
         self.input.finish(&self.dom, &self.layout);
+        self.dom.finish_input_phase();
+        self.dom.finish_widget_build();
         context::unbind_dom();
     }
 

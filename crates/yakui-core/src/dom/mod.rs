@@ -7,7 +7,7 @@ mod dynamic_scope;
 mod root;
 
 use std::any::{type_name, Any, TypeId};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::mem::replace;
 use std::panic::Location;
@@ -37,6 +37,9 @@ struct DomInner {
     builds: RefCell<Vec<ChildBuild>>,
     globals: RefCell<HashMap<TypeId, Box<dyn Any>>>,
     dynamic_scope: DynamicScope,
+    build_epoch: Cell<u64>,
+    widget_phase: Cell<bool>,
+    input_phase_depth: Cell<u32>,
 }
 
 /// A node in the [`Dom`].
@@ -88,6 +91,53 @@ impl Dom {
             "Previous DOM build unfinished"
         );
         self.start_children(self.inner.root);
+    }
+
+    /// Marks the point after queued input where the next widget build may
+    /// observe staged context resources.
+    pub(crate) fn begin_widget_build(&self) {
+        self.inner.build_epoch.set(
+            self.inner
+                .build_epoch
+                .get()
+                .checked_add(1)
+                .expect("DOM build epoch exhausted"),
+        );
+        self.inner.widget_phase.set(true);
+    }
+
+    pub(crate) fn finish_widget_build(&self) {
+        self.inner.widget_phase.set(false);
+    }
+
+    /// Returns the epoch of the most recently started widget build.
+    pub fn build_epoch(&self) -> u64 {
+        self.inner.build_epoch.get()
+    }
+
+    /// Tells whether widgets are currently being constructed for this DOM.
+    pub fn is_building(&self) -> bool {
+        self.inner.widget_phase.get() && self.inner.input_phase_depth.get() == 0
+    }
+
+    pub(crate) fn begin_input_phase(&self) {
+        self.inner.input_phase_depth.set(
+            self.inner
+                .input_phase_depth
+                .get()
+                .checked_add(1)
+                .expect("DOM input phase depth exhausted"),
+        );
+    }
+
+    pub(crate) fn finish_input_phase(&self) {
+        self.inner.input_phase_depth.set(
+            self.inner
+                .input_phase_depth
+                .get()
+                .checked_sub(1)
+                .expect("DOM input phase was not active"),
+        );
     }
 
     /// End the DOM's build phase.
@@ -433,6 +483,9 @@ impl DomInner {
             root: WidgetId::new(root, owner),
             builds: RefCell::new(Vec::new()),
             dynamic_scope: DynamicScope::new(),
+            build_epoch: Cell::new(0),
+            widget_phase: Cell::new(false),
+            input_phase_depth: Cell::new(0),
         }
     }
 }

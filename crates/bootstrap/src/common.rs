@@ -1,8 +1,7 @@
 use core::cell::Cell;
 use std::sync::Arc;
-
 use yakui::cosmic_text::fontdb;
-use yakui::font::Fonts;
+use yakui::font::{FontAttributes, FontConfiguration, Fonts};
 use yakui::paint::{Texture, TextureFilter, TextureFormat};
 use yakui::util::widget;
 use yakui::widget::Widget;
@@ -13,6 +12,27 @@ pub const OPENMOJI: &[u8] = include_bytes!("../assets/OpenMoji-color-glyf_colr_0
 pub const MONKEY_PNG: &[u8] = include_bytes!("../assets/monkey.png");
 pub const MONKEY_BLURRED_PNG: &[u8] = include_bytes!("../assets/monkey-blurred.png");
 pub const BROWN_INLAY_PNG: &[u8] = include_bytes!("../assets/brown_inlay.png");
+
+/// Builds the bundled demo faces plus the optional system face snapshot.
+pub fn common_font_configuration() -> FontConfiguration {
+    let mut fonts = FontConfiguration::default();
+    fonts.include_system_fonts();
+    static HACK: &[u8] = include_bytes!("../assets/Hack-Regular.ttf");
+    fonts
+        .add_font_source(
+            fontdb::Source::Binary(Arc::new(HACK.to_vec())),
+            FontAttributes::default(),
+        )
+        .expect("bundled Hack font source is readable")
+        .alias_monospace("Hack");
+    fonts
+        .add_font_source(
+            fontdb::Source::Binary(Arc::new(OPENMOJI.to_vec())),
+            FontAttributes::default(),
+        )
+        .expect("bundled OpenMoji font source is readable");
+    fonts
+}
 
 /// This is the state that we provide to each demo.
 ///
@@ -145,12 +165,11 @@ impl Widget for LoadCommonFontsWidget {
         _constraints: yakui::Constraints,
     ) -> yakui::Vec2 {
         if !self.loaded.get() {
-            let fonts = ctx.dom.get_global_or_init(Fonts::default);
-
-            fonts.load_system_fonts();
-            fonts.load_font_source(fontdb::Source::Binary(Arc::from(&OPENMOJI)));
-
-            self.loaded.set(true);
+            let result = Fonts::install(ctx.dom, common_font_configuration());
+            match result {
+                Ok(()) => self.loaded.set(true),
+                Err(error) => log::error!("could not stage common example fonts: {error}"),
+            }
         }
 
         Vec2::ZERO
