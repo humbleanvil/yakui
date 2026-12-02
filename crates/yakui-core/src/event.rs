@@ -71,7 +71,9 @@ pub enum Event {
     /// Commit an input-method composition. Unlike ordinary `TextInput`, this
     /// preserves composition ownership so a late commit after cancellation or
     /// focus transfer cannot insert into the next editor. A commit without a
-    /// preceding preedit is accepted by the current focus.
+    /// preceding preedit is accepted by the current focus. Widgets that opt in
+    /// with `EventInterest::TEXT_COMMIT` receive one atomic commit event;
+    /// existing text widgets continue to receive character events.
     TextCommit(String),
 
     /// Request focus of a specific widget, or clear focus if `None`.
@@ -139,6 +141,14 @@ pub enum WidgetEvent {
     /// Preedit text was sent to the widget.
     TextPreedit(String, Option<(usize, usize)>),
 
+    /// An input-method composition was committed to this widget. Widgets must
+    /// declare `EventInterest::TEXT_COMMIT` to receive this atomic event;
+    /// otherwise the input router preserves the character-event behavior.
+    ///
+    /// Unlike `TextInput`, this is one atomic edit and retains the composition
+    /// owner's selection even when the platform sent an empty preedit first.
+    TextCommit(String),
+
     /// Cancel all transient presses, drags and queued actions in this widget.
     /// Persistent editor contents, cursor position and scroll offsets survive.
     InputCancelled,
@@ -182,6 +192,10 @@ bitflags::bitflags! {
 
         /// If this widget is focused, it should receive keyboard events.
         const FOCUSED_KEYBOARD = 16;
+
+        /// Receive one atomic input-method composition commit instead of
+        /// character-by-character `TextInput` events.
+        const TEXT_COMMIT = 32;
 
         /// Notify this widget of all mouse events.
         const MOUSE_ALL = Self::MOUSE_INSIDE.bits() | Self::MOUSE_OUTSIDE.bits() | Self::MOUSE_MOVE.bits();

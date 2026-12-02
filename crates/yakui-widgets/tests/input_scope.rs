@@ -298,7 +298,7 @@ fn preedit_cancel_and_late_commit_cannot_transfer_to_the_new_editor() {
     p.ui.request_focus(p.background_editor);
     p.event(Event::TextPreedit("old".into(), Some((0, 3))));
     p.build(true, true);
-    assert_eq!(p.background, "alphaold");
+    assert_eq!(p.background, "alpha", "preedit remains provisional");
     p.scope();
     p.ui.request_focus(p.editor);
     p.event(Event::TextCommit("OLD".into()));
@@ -326,22 +326,31 @@ type Trace = Rc<RefCell<Vec<&'static str>>>;
 struct Probe {
     trace: Trace,
     escape: Option<WidgetId>,
+    atomic_commit: bool,
 }
 impl Widget for Probe {
-    type Props<'a> = (Trace, Option<WidgetId>);
+    type Props<'a> = (Trace, Option<WidgetId>, bool);
     type Response = ();
     fn new() -> Self {
         Self {
             trace: Rc::default(),
             escape: None,
+            atomic_commit: false,
         }
     }
-    fn update(&mut self, (trace, escape): Self::Props<'_>) {
+    fn update(&mut self, (trace, escape, atomic_commit): Self::Props<'_>) {
         self.trace = trace;
         self.escape = escape;
+        self.atomic_commit = atomic_commit;
     }
     fn event_interest(&self) -> EventInterest {
-        EventInterest::MOUSE_ALL | EventInterest::FOCUSED_KEYBOARD
+        EventInterest::MOUSE_ALL
+            | EventInterest::FOCUSED_KEYBOARD
+            | if self.atomic_commit {
+                EventInterest::TEXT_COMMIT
+            } else {
+                EventInterest::empty()
+            }
     }
     fn event(&mut self, ctx: EventContext<'_>, event: &WidgetEvent) -> EventResponse {
         let kind = match event {
@@ -354,6 +363,7 @@ impl Widget for Probe {
             WidgetEvent::KeyChanged { .. } => "key",
             WidgetEvent::TextInput(..) => "text",
             WidgetEvent::TextPreedit(..) => "preedit",
+            WidgetEvent::TextCommit(..) => "commit",
             WidgetEvent::InputCancelled => "cancel",
             WidgetEvent::FocusChanged { focused: true, .. } => "focus",
             WidgetEvent::FocusChanged { focused: false, .. } => "blur",
@@ -376,15 +386,23 @@ impl Widget for Probe {
         self.escape.or_else(|| self.default_navigate(ctx, dir))
     }
 }
-fn probes(ui: &mut Yakui, traces: &[Trace; 2], escape: Option<WidgetId>) -> [WidgetId; 2] {
+fn probes(
+    ui: &mut Yakui,
+    traces: &[Trace; 2],
+    escape: Option<WidgetId>,
+    atomic_commit: bool,
+) -> [WidgetId; 2] {
     ui.start();
     let mut ids = vec![];
     yakui::column(|| {
         for (i, trace) in traces.iter().enumerate() {
             ids.push(
                 yakui::constrained(Constraints::tight(Vec2::new(100., 100.)), || {
-                    context::dom()
-                        .do_widget::<Probe>((trace.clone(), if i == 1 { escape } else { None }));
+                    context::dom().do_widget::<Probe>((
+                        trace.clone(),
+                        if i == 1 { escape } else { None },
+                        atomic_commit,
+                    ));
                 })
                 .id,
             );
@@ -398,7 +416,7 @@ fn covered_widgets_receive_no_pointer_keyboard_text_or_hover_callbacks() {
     let mut ui = Yakui::new();
     ui.set_surface_size(Vec2::new(400., 400.));
     let traces: [Trace; 2] = [Rc::default(), Rc::default()];
-    let ids = probes(&mut ui, &traces, None);
+    let ids = probes(&mut ui, &traces, None, false);
     ui.set_input_scope(Some(ids[1])).unwrap();
     // Give the probe its own child ID as explicit focus (wrapper isn't interested).
     let probe = ui.dom().get(ids[1]).unwrap().children[0];
@@ -430,7 +448,6 @@ fn covered_widgets_receive_no_pointer_keyboard_text_or_hover_callbacks() {
     }));
     assert!(ui.handle_event(Event::TextInput('A')));
     assert!(ui.handle_event(Event::TextPreedit("B".into(), Some((0, 1)))));
-    assert!(ui.handle_event(Event::TextCommit("B".into())));
     assert!(
         traces[0].borrow().is_empty(),
         "covered callbacks: {:?}",
@@ -445,6 +462,24 @@ fn covered_widgets_receive_no_pointer_keyboard_text_or_hover_callbacks() {
             traces[1]
         );
     }
+    traces[1].borrow_mut().clear();
+    assert!(ui.handle_event(Event::TextCommit("B".into())));
+    assert!(traces[1].borrow().contains(&"text"));
+    assert!(!traces[1].borrow().contains(&"commit"));
+}
+
+#[test]
+fn opted_in_atomic_commit_is_exclusive_when_widget_bubbles() {
+    let mut ui = Yakui::new();
+    ui.set_surface_size(Vec2::new(400., 400.));
+    let traces: [Trace; 2] = [Rc::default(), Rc::default()];
+    let ids = probes(&mut ui, &traces, None, true);
+    let probe = ui.dom().get(ids[1]).unwrap().children[0];
+    ui.request_focus(Some(probe));
+    traces[1].borrow_mut().clear();
+
+    assert!(!ui.handle_event(Event::TextCommit("B".into())));
+    assert_eq!(&*traces[1].borrow(), &["commit"]);
 }
 
 #[test]
@@ -452,9 +487,9 @@ fn reentrant_widget_focus_cannot_escape_scope_or_resurrect_during_cancellation()
     let mut ui = Yakui::new();
     ui.set_surface_size(Vec2::new(400., 400.));
     let traces: [Trace; 2] = [Rc::default(), Rc::default()];
-    let ids = probes(&mut ui, &traces, None);
+    let ids = probes(&mut ui, &traces, None, false);
     let outside = ui.dom().get(ids[0]).unwrap().children[0];
-    probes(&mut ui, &traces, Some(outside));
+    probes(&mut ui, &traces, Some(outside), false);
     ui.set_input_scope(Some(ids[1])).unwrap();
     let inside = ui.dom().get(ids[1]).unwrap().children[0];
     ui.request_focus(Some(inside));
@@ -465,17 +500,17 @@ fn reentrant_widget_focus_cannot_escape_scope_or_resurrect_during_cancellation()
         down: true,
         modifiers: None,
     });
-    probes(&mut ui, &traces, Some(outside));
+    probes(&mut ui, &traces, Some(outside), false);
     assert_eq!(
         ui.focused_widget(),
         Some(inside),
         "custom navigation cannot nominate an outside target"
     );
     // An allowed target also cannot restore focus from InputCancelled.
-    probes(&mut ui, &traces, Some(inside));
+    probes(&mut ui, &traces, Some(inside), false);
     ui.handle_event(Event::CancelInput);
     assert_eq!(ui.focused_widget(), None);
-    probes(&mut ui, &traces, Some(inside));
+    probes(&mut ui, &traces, Some(inside), false);
     assert_eq!(
         ui.focused_widget(),
         None,
@@ -610,7 +645,7 @@ fn stale_key_release_cannot_transfer_to_the_new_focused_widget() {
     let mut ui = Yakui::new();
     ui.set_surface_size(Vec2::new(400., 400.));
     let traces: [Trace; 2] = [Rc::default(), Rc::default()];
-    let ids = probes(&mut ui, &traces, None);
+    let ids = probes(&mut ui, &traces, None, false);
     let old = ui.dom().get(ids[0]).unwrap().children[0];
     let new = ui.dom().get(ids[1]).unwrap().children[0];
     ui.request_focus(Some(old));

@@ -12,6 +12,7 @@ struct Editor {
     text: String,
     style: TextStyle,
     id: Option<WidgetId>,
+    activated: bool,
 }
 
 impl Editor {
@@ -23,6 +24,7 @@ impl Editor {
             text: text.into(),
             style: TextStyle::label(),
             id: None,
+            activated: false,
         }
     }
 
@@ -33,7 +35,9 @@ impl Editor {
                 .style(self.style.clone())
                 .show(self.text.as_str());
             self.id = Some(response.id);
-            if let Some(text) = response.into_inner().text {
+            let response = response.into_inner();
+            self.activated |= response.activated;
+            if let Some(text) = response.text {
                 self.text = text;
             }
         });
@@ -165,13 +169,30 @@ fn presentation_change_keeps_live_preedit_for_commit_and_cancel() {
         p.focus();
         p.key(KeyCode::End, true, false);
         p.ui.handle_event(Event::TextPreedit("xy".into(), Some((0, 2))));
+        assert_eq!(
+            p.text, "alpha",
+            "preedit never enters committed caller text"
+        );
         p.style.font.weight = FontWeight::BOLD;
         p.style.align = TextAlignment::End;
         p.build();
+        assert_eq!(p.text, "alpha", "frame echo excludes visible preedit");
+        let committed_width = {
+            let mut reference = Editor::new("alpha");
+            reference.style = p.style.clone();
+            reference.build();
+            reference.rendered_text_size().x
+        };
+        let provisional_width = p.rendered_text_size().x;
+        assert!(
+            provisional_width > committed_width,
+            "provisional text is rendered"
+        );
         if commit {
             p.ui.handle_event(Event::TextCommit("xy".into()));
             p.build();
             assert_eq!(p.text, "alphaxy");
+            assert!(!p.activated, "composition commit is not submission");
         } else {
             p.ui.handle_event(Event::TextPreedit(String::new(), None));
             p.build();
@@ -192,6 +213,7 @@ fn replacement_retires_old_preedit_and_accepts_fresh_input() {
         p.key(KeyCode::Home, true, false);
         p.ui.handle_event(Event::TextPreedit("old preedit".into(), Some((0, 11))));
         p.build();
+        assert_eq!(p.text, "long original text");
 
         p.text = "new".into();
         p.build();
@@ -218,7 +240,7 @@ fn replacement_retires_old_preedit_and_accepts_fresh_input() {
 
         p.ui.handle_event(Event::TextPreedit("p".into(), Some((0, 1))));
         p.build();
-        assert_eq!(p.text, "new!p");
+        assert_eq!(p.text, "new!");
         p.ui.handle_event(Event::TextCommit("P".into()));
         p.build();
         assert_eq!(p.text, "new!P", "a fresh composition can be committed");
@@ -230,4 +252,130 @@ fn replacement_retires_old_preedit_and_accepts_fresh_input() {
             "an idle direct commit keeps existing semantics"
         );
     }
+}
+
+#[test]
+fn selection_unicode_clear_commit_and_direct_commit_are_committed_only() {
+    let mut p = Editor::new("abcd");
+    p.build();
+    p.focus();
+    p.key(KeyCode::Home, true, false);
+    p.key(KeyCode::ArrowRight, true, true);
+    p.key(KeyCode::ArrowRight, true, true);
+    p.ui.handle_event(Event::TextPreedit("é中".into(), Some((1, 2))));
+    p.build();
+    assert_eq!(p.text, "abcd");
+
+    // Winit sends an empty preedit before commit; a build in between must keep
+    // the original selected range available for the committed replacement.
+    p.ui.handle_event(Event::TextPreedit(String::new(), None));
+    p.build();
+    assert_eq!(p.text, "abcd");
+    p.ui.handle_event(Event::TextCommit("界".into()));
+    p.build();
+    assert_eq!(p.text, "界cd");
+
+    p.key(KeyCode::End, true, false);
+    p.ui.handle_event(Event::TextCommit("✓".into()));
+    p.build();
+    assert_eq!(p.text, "界cd✓", "direct commit works without preedit");
+
+    p.key(KeyCode::Home, true, false);
+    p.key(KeyCode::ArrowRight, true, true);
+    p.ui.handle_event(Event::TextCommit("\n".into()));
+    p.build();
+    assert_eq!(
+        p.text, "界cd✓",
+        "control-only commits do not delete selection"
+    );
+    p.type_char('Z');
+    p.build();
+    assert_eq!(p.text, "Zcd✓", "the original selection remains editable");
+
+    p.ui.handle_event(Event::TextPreedit("caret hidden".into(), None));
+    p.build();
+    assert_eq!(p.text, "Zcd✓");
+    p.ui.handle_event(Event::TextPreedit(String::new(), None));
+    p.build();
+    assert_eq!(p.text, "Zcd✓", "a missing OS caret is safe");
+
+    let mut cancelled = Editor::new("abcd");
+    cancelled.build();
+    cancelled.focus();
+    cancelled.key(KeyCode::Home, true, false);
+    cancelled.key(KeyCode::ArrowRight, true, true);
+    cancelled.key(KeyCode::ArrowRight, true, true);
+    cancelled
+        .ui
+        .handle_event(Event::TextPreedit("候".into(), Some((0, 3))));
+    cancelled
+        .ui
+        .handle_event(Event::TextPreedit(String::new(), None));
+    cancelled.type_char('Z');
+    cancelled.build();
+    assert_eq!(cancelled.text, "Zcd", "cancellation restores selected text");
+}
+
+#[test]
+fn ordinary_typing_and_suppressed_shortcuts_do_not_commit_preedit() {
+    let mut p = Editor::new("abc");
+    p.build();
+    p.focus();
+    p.key(KeyCode::Home, true, false);
+    p.key(KeyCode::ArrowRight, true, false);
+    p.ui.handle_event(Event::TextPreedit("候".into(), Some((0, 3))));
+    for key in [KeyCode::KeyC, KeyCode::KeyX, KeyCode::KeyV] {
+        p.ui.handle_event(Event::KeyChanged {
+            key,
+            down: true,
+            modifiers: Some(Modifiers::CONTROL),
+        });
+    }
+    p.ui.handle_event(Event::KeyChanged {
+        key: KeyCode::Enter,
+        down: true,
+        modifiers: None,
+    });
+    assert!(!p.activated);
+
+    p.type_char('!');
+    p.ui.handle_event(Event::TextPreedit("語".into(), Some((0, 3))));
+    p.build();
+    assert_eq!(p.text, "a!bc", "ordinary typing commits independently");
+    let visible_width = p.rendered_text_size().x;
+    let mut reference = Editor::new("a!bc");
+    reference.build();
+    assert!(visible_width > reference.rendered_text_size().x);
+
+    p.ui.handle_event(Event::TextCommit("語".into()));
+    p.build();
+    assert_eq!(p.text, "a!語bc");
+    assert!(
+        !p.activated,
+        "Enter during active composition did not submit"
+    );
+}
+
+#[test]
+fn cancelled_preedit_releases_keys_for_explicit_submission() {
+    let mut p = Editor::new("saved draft");
+    p.build();
+    p.focus();
+    p.ui.handle_event(Event::TextPreedit("候補".into(), Some((0, 6))));
+    p.ui.handle_event(Event::TextPreedit(String::new(), None));
+    p.build();
+    assert_eq!(p.text, "saved draft");
+
+    p.key(KeyCode::Enter, true, false);
+    p.build();
+    assert!(
+        p.activated,
+        "Enter after cancellation remains explicit submit"
+    );
+    p.ui.handle_event(Event::TextCommit("late".into()));
+    p.build();
+    assert_eq!(
+        p.text, "saved draft",
+        "retired cancellation rejects late commit"
+    );
 }
