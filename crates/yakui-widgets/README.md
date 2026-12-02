@@ -19,10 +19,14 @@ is an empty set for clearing fonts, while `Default` includes the bundled
 Roboto-Regular face. Reinstalling an equivalent declaration is inert.
 
 Family aliases and `FontAttributes::family_name` select faces by the alias
-Yakui uses; Cosmic Text still matches the face's real database family. Configure
-`FontFallback` with immutable common and per-script family lists. Those names
-must be present in the installed database. System-font discovery is optional
-and snapshots this machine's font set when the configuration is built.
+Yakui uses; Cosmic Text still matches the face's real database family. Generic
+families without an inferred or explicit alias, and unavailable named-family
+requests, resolve to the deterministic primary installed family. The
+`forbidden` list excludes faces from unconstrained secondary fallback while
+keeping the requested primary usable. Configure `FontFallback` with immutable
+common and per-script family lists; those names must be present in the installed
+database. System-font discovery is optional and snapshots this machine's font
+set when the configuration is built.
 Unsupported `.notdef` glyphs and an empty installed font set use the existing
 paint refusal result. Blank and default-ignorable text remains a successful
 zero-ink result. Call `Fonts::generation(dom)` for read-only diagnostics.

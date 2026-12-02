@@ -385,16 +385,17 @@ impl Widget for TextBoxWidget {
 
         Fonts::with_build(&dom, |fonts| {
             if self.cosmic_editor.borrow().is_none() {
+                let metrics = cosmic_text::Metrics {
+                    font_size: 1.0,
+                    line_height: 1.0,
+                };
+                let buffer = if fonts.face_count == 0 {
+                    cosmic_text::Buffer::new_empty(metrics)
+                } else {
+                    cosmic_text::Buffer::new(&mut fonts.font_system, metrics)
+                };
                 self.cosmic_editor.replace(Some(cosmic_text::Editor::new(
-                    cosmic_text::BufferRef::Owned(cosmic_text::Buffer::new(
-                        &mut fonts.font_system,
-                        // dummy value, updated during layout
-                        // this is really just to make sure `editor` exists when we set the text a few lines later
-                        cosmic_text::Metrics {
-                            font_size: 1.0,
-                            line_height: 1.0,
-                        },
-                    )),
+                    cosmic_text::BufferRef::Owned(buffer),
                 )));
             }
         });

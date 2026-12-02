@@ -62,6 +62,9 @@ impl FontFallback {
         self
     }
 
+    /// Excludes these families from unconstrained secondary fallback. They may
+    /// still serve as the requested primary face or a declared script/common
+    /// fallback.
     pub fn forbidden(&mut self, families: impl IntoIterator<Item = &'static str>) -> &mut Self {
         self.forbidden.extend(families);
         self
@@ -244,11 +247,51 @@ impl FontConfiguration {
                 return Err(FontConfigurationError::MissingFamily(alias.to_string()));
             }
         }
-        selection.serif_family = self.aliases.serif.unwrap_or_default();
-        selection.sans_serif_family = self.aliases.sans_serif.unwrap_or_default();
-        selection.cursive_family = self.aliases.cursive.unwrap_or_default();
-        selection.fantasy_family = self.aliases.fantasy.unwrap_or_default();
-        selection.monospace_family = self.aliases.monospace.unwrap_or_default();
+        let primary_family = selection.font_keys.keys().next().cloned();
+        if let Some(alias) = self.aliases.serif {
+            selection.serif_family = alias;
+        }
+        if let Some(alias) = self.aliases.sans_serif {
+            selection.sans_serif_family = alias;
+        }
+        if let Some(alias) = self.aliases.cursive {
+            selection.cursive_family = alias;
+        }
+        if let Some(alias) = self.aliases.fantasy {
+            selection.fantasy_family = alias;
+        }
+        if let Some(alias) = self.aliases.monospace {
+            selection.monospace_family = alias;
+        }
+        if let Some(primary_family) = primary_family {
+            for family in [
+                &mut selection.serif_family,
+                &mut selection.sans_serif_family,
+                &mut selection.cursive_family,
+                &mut selection.fantasy_family,
+                &mut selection.monospace_family,
+            ] {
+                if family.is_empty() {
+                    *family = primary_family.clone();
+                }
+            }
+
+            if let Some(family) = selection.registered_family(&selection.serif_family) {
+                database.set_serif_family(family);
+            }
+            if let Some(family) = selection.registered_family(&selection.sans_serif_family) {
+                database.set_sans_serif_family(family);
+            }
+            if let Some(family) = selection.registered_family(&selection.cursive_family) {
+                database.set_cursive_family(family);
+            }
+            if let Some(family) = selection.registered_family(&selection.fantasy_family) {
+                database.set_fantasy_family(family);
+            }
+            if let Some(family) = selection.registered_family(&selection.monospace_family) {
+                database.set_monospace_family(family);
+            }
+        }
         let face_count = database.faces().count();
 
         let font_system = cosmic_text::FontSystem::new_with_locale_and_db_and_fallback(
@@ -269,16 +312,20 @@ impl FontConfiguration {
 impl Default for FontConfiguration {
     fn default() -> Self {
         let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
-        let mut config = Self::new(locale);
         #[cfg(feature = "default-fonts")]
         {
+            let mut config = Self::new(locale);
             static DEFAULT_BYTES: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
             config
                 .sources
                 .push((Arc::new(DEFAULT_BYTES.to_vec()), FontAttributes::default()));
             config.aliases.sans_serif = Some("Roboto".into());
+            config
         }
-        config
+        #[cfg(not(feature = "default-fonts"))]
+        {
+            Self::new(locale)
+        }
     }
 }
 
@@ -469,34 +516,74 @@ impl FontSelection {
         }
     }
 
+    fn registered_family(&self, family_name: &str) -> Option<String> {
+        let family = self.font_keys.get_key_value(family_name)?.0.clone();
+        let key = self.font_keys.get(&family)?.first()?;
+        let attrs = self.cosmic_attrs.get(&FontKey {
+            family: FontFamily::Name(family),
+            stretch: key.stretch,
+            style: key.style,
+            weight: key.weight,
+        })?;
+        match attrs.as_attrs().family {
+            cosmic_text::Family::Name(family) => Some(family.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Resolves generic and unavailable named families to the first registered
+    /// family when the requested family has no installed face.
     pub fn get_cosmic_attrs(&self, font_key: &FontKey) -> cosmic_text::Attrs<'_> {
         let family_name = self.resolve_family_name(&font_key.family);
-
-        self.query(&FontKey {
+        let requested = FontKey {
             family: FontFamily::Name(family_name.clone()),
             stretch: font_key.stretch,
             style: font_key.style,
             weight: font_key.weight,
-        })
-        .and_then(|font_key| self.cosmic_attrs.get(&font_key))
-        .map(|attrs| {
-            // variable fonts exist so maybe our stored attribute is wrong anyway--the weight and stretch returned would simply be bogus
-            // cosmic-text is capable of handling them, but fontdb::FaceInfo doesn't report this kind of info,
-            // so we'll just pretend a match exists and move on with our day :)
-            attrs
-                .as_attrs()
-                .weight(font_key.weight.into())
-                .stretch(font_key.stretch.into())
-        })
-        .unwrap_or_else(|| {
-            log::warn!(
-                "Font family {:?} ({}) not found.",
-                font_key.family,
-                family_name
-            );
+        };
 
-            cosmic_text::Attrs::new()
-        })
+        self.query(&requested)
+            .and_then(|font_key| self.cosmic_attrs.get(&font_key))
+            .or_else(|| {
+                let primary = self.font_keys.keys().next()?;
+                let primary_key = FontKey {
+                    family: FontFamily::Name(primary.clone()),
+                    stretch: font_key.stretch,
+                    style: font_key.style,
+                    weight: font_key.weight,
+                };
+                self.query(&primary_key)
+                    .and_then(|font_key| self.cosmic_attrs.get(&font_key))
+            })
+            .or_else(|| {
+                let primary = self.font_keys.keys().next()?;
+                self.font_keys.get(primary)?.first().and_then(|key| {
+                    self.cosmic_attrs.get(&FontKey {
+                        family: FontFamily::Name(primary.clone()),
+                        stretch: key.stretch,
+                        style: key.style,
+                        weight: key.weight,
+                    })
+                })
+            })
+            .map(|attrs| {
+                // variable fonts exist so maybe our stored attribute is wrong anyway--the weight and stretch returned would simply be bogus
+                // cosmic-text is capable of handling them, but fontdb::FaceInfo doesn't report this kind of info,
+                // so we'll just pretend a match exists and move on with our day :)
+                attrs
+                    .as_attrs()
+                    .weight(font_key.weight.into())
+                    .stretch(font_key.stretch.into())
+            })
+            .unwrap_or_else(|| {
+                log::warn!(
+                    "No installed face found for {:?} ({}); using the primary installed family.",
+                    font_key.family,
+                    family_name
+                );
+
+                cosmic_text::Attrs::new()
+            })
     }
 
     pub fn font_families(&self) -> impl Iterator<Item = &Cow<'static, str>> {
@@ -897,6 +984,14 @@ mod tests {
     }
 
     fn frame(ui: &mut Yakui, text: &str) -> Vec<DrawSnapshot> {
+        frame_with_style(ui, text, &TextStyle::label()).1
+    }
+
+    fn frame_with_style(
+        ui: &mut Yakui,
+        text: &str,
+        style: &TextStyle,
+    ) -> (yakui_core::paint::PaintResult, Vec<DrawSnapshot>) {
         ui.set_paint_limit(yakui_core::paint::PaintLimits {
             max_texture_size_1d: 256,
             max_texture_size_2d: 256,
@@ -904,46 +999,32 @@ mod tests {
         });
         ui.start();
         crate::column(|| {
-            RenderText::new().show(text, &TextStyle::label());
+            RenderText::new().show(text, style);
         });
         ui.finish();
-        ui.paint();
-        ui.paint_dom()
-            .layers()
-            .iter()
-            .flat_map(|layer| &layer.calls)
-            .filter(|call| call.pipeline == Pipeline::Text)
-            .map(|call| {
-                let texture = match call.texture {
-                    Some(TextureId::Managed(texture)) => texture,
-                    _ => panic!("text draws use managed atlas textures"),
-                };
-                (
-                    texture,
-                    ui.paint_dom()
-                        .textures()
-                        .get(texture)
-                        .unwrap()
-                        .data()
-                        .to_vec(),
-                    call.vertices
-                        .iter()
-                        .map(|vertex| {
-                            [
-                                vertex.position.x,
-                                vertex.position.y,
-                                vertex.texcoord.x,
-                                vertex.texcoord.y,
-                                vertex.color.x,
-                                vertex.color.y,
-                                vertex.color.z,
-                                vertex.color.w,
-                            ]
-                        })
-                        .collect(),
-                )
-            })
-            .collect()
+        let result = ui.paint().result();
+        (result, frame_snapshot(ui))
+    }
+
+    fn textbox_frame(
+        ui: &mut Yakui,
+        text: &str,
+        style: &TextStyle,
+    ) -> (yakui_core::paint::PaintResult, Vec<DrawSnapshot>) {
+        ui.set_paint_limit(yakui_core::paint::PaintLimits {
+            max_texture_size_1d: 256,
+            max_texture_size_2d: 256,
+            max_texture_size_3d: 256,
+        });
+        ui.start();
+        crate::column(|| {
+            crate::widgets::TextBox::new()
+                .style(style.clone())
+                .show(text);
+        });
+        ui.finish();
+        let result = ui.paint().result();
+        (result, frame_snapshot(ui))
     }
 
     #[test]
@@ -1033,6 +1114,147 @@ mod tests {
         frame(&mut ui, "office");
         assert_eq!(Fonts::generation(ui.dom()), generation + 1);
         assert!(shape(&ui).is_none(), "the active empty set cannot shape");
+    }
+
+    #[test]
+    fn primary_family_survives_forbidden_fallback_and_unknown_family_requests() {
+        static ROBOTO: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+        let mut config = FontConfiguration::new("en-US");
+        config
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(ROBOTO.to_vec())),
+                FontAttributes::default(),
+            )
+            .unwrap();
+        let mut fallback = FontFallback::default();
+        fallback.forbidden(["Roboto"]);
+        config.fallback(fallback);
+
+        let mut ui = Yakui::new();
+        Fonts::install(ui.dom(), config).unwrap();
+        let sans_style = TextStyle::label();
+        assert!(Fonts::shape_text(
+            ui.dom(),
+            "café",
+            &sans_style.font,
+            sans_style.to_metrics(1.0),
+            300.0,
+        )
+        .is_some());
+
+        let (render_result, sans_render) = frame_with_style(&mut ui, "café", &sans_style);
+        assert!(!render_result.text_refused());
+        assert!(!sans_render.is_empty());
+        let generation = Fonts::generation(ui.dom());
+
+        let mut unknown_style = sans_style.clone();
+        unknown_style.font.family = FontFamily::Name("Unavailable Test Family".into());
+        let (unknown_result, unknown_render) = frame_with_style(&mut ui, "café", &unknown_style);
+        assert!(!unknown_result.text_refused());
+        assert_eq!(unknown_render, sans_render);
+        assert_eq!(Fonts::generation(ui.dom()), generation);
+
+        let (missing_result, missing_draws) =
+            frame_with_style(&mut ui, "\u{10ffff}", &unknown_style);
+        assert!(missing_result.text_refused());
+        assert!(missing_draws.is_empty());
+
+        let (textbox_result, sans_textbox) = textbox_frame(&mut ui, "café", &sans_style);
+        assert!(!textbox_result.text_refused());
+        assert!(!sans_textbox.is_empty());
+        let (unknown_textbox_result, unknown_textbox) =
+            textbox_frame(&mut ui, "café", &unknown_style);
+        assert!(!unknown_textbox_result.text_refused());
+        assert_eq!(unknown_textbox, sans_textbox);
+
+        let attrs = Fonts::shape_text(
+            ui.dom(),
+            "café",
+            &unknown_style.font,
+            unknown_style.to_metrics(1.0),
+            300.0,
+        )
+        .expect("an unknown family resolves to the registered primary");
+        let glyphs = attrs
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.glyph_id))
+            .collect::<Vec<_>>();
+        let sans_glyphs = Fonts::shape_text(
+            ui.dom(),
+            "café",
+            &sans_style.font,
+            sans_style.to_metrics(1.0),
+            300.0,
+        )
+        .unwrap()
+        .layout_runs()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.glyph_id))
+        .collect::<Vec<_>>();
+        assert_eq!(glyphs, sans_glyphs);
+
+        let (recovered_result, recovered) = frame_with_style(&mut ui, "café", &sans_style);
+        assert!(!recovered_result.text_refused());
+        assert!(!recovered.is_empty());
+        assert_eq!(Fonts::generation(ui.dom()), generation);
+    }
+
+    #[test]
+    fn all_generic_and_synthetic_style_requests_resolve_to_installed_faces() {
+        let mut ui = Yakui::new();
+        static ROBOTO: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+        let mut config = FontConfiguration::new("en-US");
+        config
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(ROBOTO.to_vec())),
+                FontAttributes::default(),
+            )
+            .unwrap();
+        Fonts::install(ui.dom(), config).unwrap();
+        let generics = [
+            FontFamily::Serif,
+            FontFamily::SansSerif,
+            FontFamily::Cursive,
+            FontFamily::Fantasy,
+            FontFamily::Monospace,
+        ];
+        for family in generics {
+            let style = TextStyle::label().font(FontKey {
+                family,
+                stretch: FontWidth::Condensed,
+                style: FontStyle::Italic,
+                weight: FontWeight::BLACK,
+            });
+            let (result, draws) = frame_with_style(&mut ui, "A", &style);
+            assert!(!result.text_refused());
+            assert!(!draws.is_empty());
+        }
+    }
+
+    #[test]
+    fn fresh_textbox_is_safe_with_empty_fonts_and_recovers_after_install() {
+        let mut ui = Yakui::new();
+        Fonts::install(ui.dom(), FontConfiguration::new("en-US")).unwrap();
+
+        let style = TextStyle::label();
+        let (empty_result, empty_draws) = textbox_frame(&mut ui, "saved", &style);
+        assert!(empty_result.text_refused());
+        assert!(empty_draws.is_empty());
+        assert_eq!(Fonts::face_count(ui.dom()), 0);
+
+        static ROBOTO: &[u8] = include_bytes!("../assets/Roboto-Regular.ttf");
+        let mut config = FontConfiguration::new("en-US");
+        config
+            .add_font_source(
+                cosmic_text::fontdb::Source::Binary(Arc::new(ROBOTO.to_vec())),
+                FontAttributes::default(),
+            )
+            .unwrap();
+        Fonts::install(ui.dom(), config).unwrap();
+
+        let (recovered_result, recovered_draws) = textbox_frame(&mut ui, "saved", &style);
+        assert!(!recovered_result.text_refused());
+        assert!(!recovered_draws.is_empty());
+        assert_eq!(Fonts::face_count(ui.dom()), 1);
     }
 
     #[test]
