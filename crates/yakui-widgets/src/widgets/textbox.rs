@@ -9,14 +9,14 @@ use yakui_core::geometry::{Color, Constraints, FlexFit, Vec2};
 use yakui_core::input::{KeyCode, Modifiers, MouseButton};
 use yakui_core::navigation::NavDirection;
 use yakui_core::widget::{EventContext, FocusPolicy, LayoutContext, PaintContext, Widget};
-use yakui_core::{context, Response};
+use yakui_core::{context, Response, WidgetId};
 
 use crate::clipboard::ClipboardHolder;
 use crate::font::Fonts;
 use crate::shapes;
 use crate::style::{TextAlignment, TextStyle};
 use crate::util::widget;
-use crate::widgets::RenderTextResponse;
+use crate::widgets::{RenderTextResponse, RenderTextWidget};
 use crate::{auto_builders, colors, pad};
 
 use super::{Pad, RenderText};
@@ -123,17 +123,18 @@ pub struct TextBoxWidget {
     preedit_cursor: Option<cosmic_text::Cursor>,
     preedit_cursor_end: Option<cosmic_text::Cursor>,
 
-    render_text_response: RenderTextResponse,
+    render_text_id: Option<WidgetId>,
+    render_text_response: Cell<RenderTextResponse>,
 
     cosmic_editor: RefCell<Option<cosmic_text::Editor<'static>>>,
     is_textbox_empty: bool,
     size_changed: Cell<bool>,
     scroll_changed: Cell<bool>,
     text_changed: Cell<bool>,
-    /// Whether the Cosmic Text editor context has changed the text since the
-    /// previous update. Edits from the user take precedence over edits from the
-    /// application.
+    /// Whether the editor has an edit that has not yet been returned to the caller.
+    /// An actual caller replacement takes precedence over that pending edit.
     text_changed_by_cosmic: Cell<bool>,
+    retire_composition: Cell<bool>,
 }
 
 pub struct TextBoxResponse {
@@ -187,7 +188,8 @@ impl Widget for TextBoxWidget {
             preedit_cursor: None,
             preedit_cursor_end: None,
 
-            render_text_response: RenderTextResponse::default(),
+            render_text_id: None,
+            render_text_response: Cell::new(RenderTextResponse::default()),
 
             cosmic_editor: RefCell::new(None),
             is_textbox_empty: true,
@@ -195,6 +197,7 @@ impl Widget for TextBoxWidget {
             scroll_changed: Cell::new(false),
             text_changed: Cell::new(true),
             text_changed_by_cosmic: Cell::new(false),
+            retire_composition: Cell::new(false),
         }
     }
 
@@ -203,19 +206,26 @@ impl Widget for TextBoxWidget {
     }
 
     fn update(&mut self, (props, text): Self::Props<'_>) -> Self::Response {
-        // We need to initialize text attributes later when text or style is default
-        let text_changed_by_caller = self.cosmic_editor.borrow().is_none()
-            || text != self.text
-            || props.style != self.props.style;
-        if text_changed_by_caller {
+        let text_replaced_by_caller = self.cosmic_editor.borrow().is_none() || text != self.text;
+        let font_changed = props.style.font != self.props.style.font;
+        let align_changed = props.style.align != self.props.style.align;
+        let editor_style_changed = font_changed || align_changed;
+        let layout_style_changed = editor_style_changed
+            || props.style.font_size != self.props.style.font_size
+            || props.style.line_height() != self.props.style.line_height();
+        if text_replaced_by_caller {
             self.text_changed_by_cosmic.set(false);
         }
         let text_changed_by_cosmic = self.text_changed_by_cosmic.take();
         self.text_changed
-            .set(text_changed_by_caller || text_changed_by_cosmic);
+            .set(text_replaced_by_caller || editor_style_changed || text_changed_by_cosmic);
+
+        if text_replaced_by_caller {
+            self.retire_composition.set(true);
+        }
 
         self.props = props;
-        if text != self.text {
+        if text_replaced_by_caller && text != self.text {
             self.text = text.to_string();
         }
 
@@ -239,13 +249,24 @@ impl Widget for TextBoxWidget {
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
-        let size_changed = self.size_changed.take();
+        let size_changed = self.size_changed.take() || layout_style_changed;
+        if layout_style_changed {
+            // Keep the flag set for this build's layout pass even when RenderText's
+            // measured bounds happen to remain the same.
+            self.size_changed.set(true);
+        }
         let scroll_changed = self.scroll_changed.get();
 
         let mut new_scroll = None;
 
         fonts.with_inner(|fonts| {
-            if text_changed_by_caller {
+            if text_replaced_by_caller {
+                // Caller replacement retires any outstanding composition range. Its
+                // later cancellation must not apply indices from the old contents.
+                self.preedit_text.clear();
+                self.preedit_cursor = None;
+                self.preedit_cursor_end = None;
+
                 editor.set_cursor(cosmic_text::Cursor::new(0, 0));
                 editor.set_selection(cosmic_text::Selection::None);
                 editor.with_buffer_mut(|buffer| {
@@ -262,15 +283,27 @@ impl Widget for TextBoxWidget {
                     &mut fonts.font_system,
                     cosmic_text::Action::Motion(cosmic_text::Motion::BufferEnd),
                 );
+            } else if font_changed {
+                let attrs = fonts
+                    .font_selection
+                    .get_cosmic_attrs(&self.props.style.font);
+                editor.with_buffer_mut(|buffer| {
+                    for line in buffer.lines.iter_mut() {
+                        line.set_attrs_list(cosmic_text::AttrsList::new(&attrs));
+                    }
+                });
             }
 
-            if text_changed_by_caller || text_changed_by_cosmic {
+            if text_replaced_by_caller || align_changed || text_changed_by_cosmic {
                 editor.with_buffer_mut(|buffer| {
-                    // apply styles
                     for line in buffer.lines.iter_mut() {
                         line.set_align(self.props.style.align.into());
                     }
+                });
+            }
 
+            if text_replaced_by_caller || text_changed_by_cosmic {
+                editor.with_buffer(|buffer| {
                     self.is_textbox_empty = !(buffer.lines.len() > 1
                         || buffer.lines.iter().any(|v| !v.text().is_empty()));
                 });
@@ -280,8 +313,9 @@ impl Widget for TextBoxWidget {
                 // TODO: Madeline Sparkles: this entire thing shouldn't be needed but there's a bug in cosmic-text.
                 editor.with_buffer_mut(|buffer| {
                     let mut scroll = buffer.scroll();
-                    let scrollable_area = self.render_text_response.measured_size.y
-                        - self.render_text_response.physical_size.y;
+                    let render_text_response = self.render_text_response.get();
+                    let scrollable_area =
+                        render_text_response.measured_size.y - render_text_response.physical_size.y;
                     scroll.vertical = scroll.vertical.clamp(0.0, scrollable_area.max(0.0));
 
                     if scroll != buffer.scroll() {
@@ -334,14 +368,14 @@ impl Widget for TextBoxWidget {
                 render_text.cursor_color = self.props.cursor_color;
             }
 
-            let response = render_text
-                .show_with_scroll(text, style, new_scroll)
-                .into_inner();
+            let response = render_text.show_with_scroll(text, style, new_scroll);
+            self.render_text_id = Some(response.id);
+            let response = response.into_inner();
 
-            if self.render_text_response != response {
+            if self.render_text_response.get() != response {
                 self.size_changed.set(true);
             }
-            self.render_text_response = response;
+            self.render_text_response.set(response);
         });
 
         Self::Response {
@@ -357,30 +391,68 @@ impl Widget for TextBoxWidget {
     }
 
     fn layout(&self, ctx: LayoutContext<'_>, constraints: Constraints) -> Vec2 {
-        if self.active {
-            ctx.input.enable_text_input();
+        let dom = ctx.dom;
+        let input = ctx.input;
+        let layout = ctx.layout;
+        let paint = ctx.paint;
+
+        if self.retire_composition.take() {
+            input.retire_composition(dom.current());
         }
 
-        let size_changed = self.size_changed.get();
+        if self.active {
+            input.enable_text_input();
+        }
+
+        // Lay out the real child first so the editor uses this frame's exact width
+        // and height, including padding, inline measurement, and the active constraints.
+        let size = self.default_layout(
+            LayoutContext {
+                dom,
+                input,
+                layout: &mut *layout,
+                paint,
+            },
+            constraints,
+        );
+
+        let render_text_node = dom.get(self.render_text_id.unwrap()).unwrap();
+        let render_text = render_text_node
+            .widget
+            .as_any()
+            .downcast_ref::<RenderTextWidget>()
+            .unwrap();
+        let render_text_response = render_text.layout_response();
+        let render_text_scroll = render_text.layout_scroll();
+        let scale_factor = layout.scale_factor();
+        let size_changed =
+            self.size_changed.get() || render_text_response != self.render_text_response.get();
 
         let text_changed = self.text_changed.take();
-        let scroll_changed = self.scroll_changed.take();
+        let mut scroll_changed = self.scroll_changed.take();
 
         let mut editor_ref = self.cosmic_editor.borrow_mut();
         let editor = editor_ref.as_mut().unwrap();
 
-        let fonts = ctx.dom.get_global_or_init(Fonts::default);
+        let fonts = dom.get_global_or_init(Fonts::default);
         fonts.with_inner(|fonts| {
             let scroll = editor.with_buffer(|buffer| buffer.scroll());
 
             if size_changed {
                 editor.with_buffer_mut(|buffer| {
-                    buffer.set_metrics(self.props.style.to_metrics(ctx.layout.scale_factor()));
+                    buffer.set_metrics(self.props.style.to_metrics(scale_factor));
                     buffer.set_size(
-                        Some(self.render_text_response.physical_size.x),
-                        self.render_text_response.max_size.1,
+                        Some(render_text_response.physical_size.x),
+                        render_text_response.max_size.1,
                     );
                 });
+            }
+
+            if let Some(render_text_scroll) = render_text_scroll {
+                if scroll != render_text_scroll {
+                    editor.with_buffer_mut(|buffer| buffer.set_scroll(render_text_scroll));
+                    scroll_changed = true;
+                }
             }
 
             if size_changed || text_changed || scroll_changed {
@@ -393,7 +465,10 @@ impl Widget for TextBoxWidget {
             }
         });
 
-        self.default_layout(ctx, constraints)
+        self.render_text_response.set(render_text_response);
+        self.size_changed.set(false);
+
+        size
     }
 
     fn paint(&self, ctx: PaintContext<'_>) {

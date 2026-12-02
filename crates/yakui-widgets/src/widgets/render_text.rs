@@ -111,6 +111,21 @@ pub struct RenderTextWidget {
     text_cursor: Cell<Option<(Rect, i32)>>,
 }
 
+impl RenderTextWidget {
+    pub(crate) fn layout_response(&self) -> RenderTextResponse {
+        RenderTextResponse {
+            measured_size: self.measured_size.get(),
+            physical_size: self.physical_text_size.get(),
+            size: self.text_size.get(),
+            max_size: self.max_size.get().unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn layout_scroll(&self) -> Option<cosmic_text::Scroll> {
+        self.buffer.borrow().as_ref().map(|buffer| buffer.scroll())
+    }
+}
+
 impl Widget for RenderTextWidget {
     type Props<'a> = (
         RenderText,
@@ -161,12 +176,7 @@ impl Widget for RenderTextWidget {
         self.props = props;
         self.scroll = scroll;
 
-        Self::Response {
-            measured_size: self.measured_size.get(),
-            physical_size: self.physical_text_size.get(),
-            size: self.text_size.get(),
-            max_size: self.max_size.get().unwrap_or_default(),
-        }
+        self.layout_response()
     }
 
     fn layout(&self, ctx: LayoutContext<'_>, constraints: Constraints) -> Vec2 {
