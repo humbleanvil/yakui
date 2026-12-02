@@ -346,7 +346,9 @@ impl Widget for RenderTextWidget {
             // Text is a single semantic value. If any raster cannot be safely
             // represented this frame, omit the whole label instead of emitting
             // a plausible but truncated number or identifier.
-            if !glyph_error {
+            if glyph_error {
+                ctx.paint.report_text_refusal();
+            } else {
                 for run in buffer.layout_runs() {
                     for glyph in run.glyphs {
                         if let Ok(Some(render)) =
@@ -518,4 +520,144 @@ pub fn measure_text_height(
     buffer.shape_until_scroll(font_system, false);
 
     buffer.layout_runs().map(|run| run.line_height).sum::<f32>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yakui_core::paint::{PaintLimits, PaintResult};
+    use yakui_core::{ManagedTextureId, TextureId, Yakui};
+
+    fn set_limit(ui: &mut Yakui, size: u32) {
+        ui.set_paint_limit(PaintLimits {
+            max_texture_size_1d: size,
+            max_texture_size_2d: size,
+            max_texture_size_3d: size,
+        });
+    }
+
+    fn paint_labels(ui: &mut Yakui, labels: &[&str]) -> PaintResult {
+        ui.start();
+        crate::column(|| {
+            for label in labels {
+                RenderText::new().show(label, &TextStyle::label());
+            }
+        });
+        ui.finish();
+        ui.paint().result()
+    }
+
+    fn text_draws(paint: &PaintDom) -> Vec<(ManagedTextureId, Vec<Vertex>)> {
+        paint
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.calls)
+            .filter(|call| call.pipeline == Pipeline::Text)
+            .map(|call| {
+                let texture = match call.texture {
+                    Some(TextureId::Managed(texture)) => texture,
+                    _ => panic!("text draw must use a managed glyph texture"),
+                };
+                (texture, call.vertices.clone())
+            })
+            .collect()
+    }
+
+    use yakui_core::paint::Vertex;
+
+    #[test]
+    fn real_text_paint_reports_refusals_and_resets_per_full_traversal() {
+        let mut ui = Yakui::new();
+        set_limit(&mut ui, 3);
+
+        let result = paint_labels(&mut ui, &[".W", "A"]);
+        assert!(result.text_refused());
+        assert!(
+            text_draws(ui.paint_dom()).is_empty(),
+            "refused labels draw no prefix"
+        );
+        assert!(ui.paint().result().text_refused());
+        assert!(text_draws(ui.paint_dom()).is_empty());
+
+        // A full paint in the same build reports its own traversal result.
+        ui.set_paint_limit(PaintLimits {
+            max_texture_size_1d: 256,
+            max_texture_size_2d: 256,
+            max_texture_size_3d: 256,
+        });
+        assert!(!ui.paint().result().text_refused());
+        let draws = text_draws(ui.paint_dom());
+        assert!(!draws.is_empty());
+        assert!(draws.iter().all(|(_, vertices)| !vertices.is_empty()));
+        let first_texture = draws[0].0;
+        let retained_pixels = ui
+            .paint_dom()
+            .textures()
+            .get(first_texture)
+            .unwrap()
+            .data()
+            .to_vec();
+        let repeated = ui.paint().result();
+        assert!(!repeated.text_refused());
+        assert_eq!(text_draws(ui.paint_dom())[0].0, first_texture);
+        assert_eq!(
+            ui.paint_dom().textures().get(first_texture).unwrap().data(),
+            retained_pixels
+        );
+    }
+
+    #[test]
+    fn successful_labels_after_refusal_and_zero_ink_are_distinguished() {
+        let mut ui = Yakui::new();
+        set_limit(&mut ui, 3);
+        let result = paint_labels(&mut ui, &[".W", "."]);
+        assert!(result.text_refused());
+        assert!(
+            !text_draws(ui.paint_dom()).is_empty(),
+            "later successful label paints"
+        );
+        assert_eq!(
+            text_draws(ui.paint_dom())
+                .iter()
+                .map(|(_, vertices)| vertices.len())
+                .sum::<usize>(),
+            4,
+            "only the later successful label emits text geometry"
+        );
+
+        let mut prefix = Yakui::new();
+        set_limit(&mut prefix, 3);
+        assert!(!paint_labels(&mut prefix, &["."]).text_refused());
+        assert_eq!(text_draws(prefix.paint_dom())[0].1.len(), 4);
+
+        let mut blank = Yakui::new();
+        set_limit(&mut blank, 3);
+        let result = paint_labels(&mut blank, &[" "]);
+        assert!(!result.text_refused());
+        assert!(text_draws(blank.paint_dom()).is_empty());
+    }
+
+    #[test]
+    fn refusal_result_is_independent_for_separate_and_forked_contexts() {
+        let mut refusing = Yakui::new();
+        set_limit(&mut refusing, 3);
+        let result = paint_labels(&mut refusing, &["A"]);
+        assert!(result.text_refused());
+
+        let mut independent = Yakui::new();
+        set_limit(&mut independent, 256);
+        let result = paint_labels(&mut independent, &["A"]);
+        assert!(!result.text_refused());
+        assert!(!text_draws(independent.paint_dom()).is_empty());
+
+        let mut forked = refusing.fork();
+        assert!(!forked.paint_dom().result().text_refused());
+        assert!(refusing.paint_dom().result().text_refused());
+        set_limit(&mut forked, 3);
+        let fork_result = paint_labels(&mut forked, &[".W", "."]);
+        assert!(fork_result.text_refused());
+        assert!(!independent.paint_dom().result().text_refused());
+        assert!(refusing.paint_dom().result().text_refused());
+        assert!(!text_draws(independent.paint_dom()).is_empty());
+    }
 }
