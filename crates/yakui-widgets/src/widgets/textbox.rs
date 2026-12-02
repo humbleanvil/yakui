@@ -682,18 +682,41 @@ impl Widget for TextBoxWidget {
             }
             return EventResponse::Sink;
         }
-        if matches!(event, WidgetEvent::TextInput(..)) && self.preedit_cursor.is_some() {
-            self.retire_preedit();
-            ctx.input.retire_composition(ctx.dom.current());
+        if let WidgetEvent::TextInput(character, modifiers) = event {
+            let admissible_edit = !character.is_control() && !modifiers.ctrl() && !modifiers.meta();
+            if admissible_edit && self.preedit_cursor.is_some() {
+                self.retire_preedit();
+                ctx.input.retire_composition(ctx.dom.current());
+            }
         }
-        if matches!(event, WidgetEvent::KeyChanged { down: true, .. })
-            && self.preedit_cursor.is_some()
+        if let WidgetEvent::KeyChanged {
+            key,
+            down,
+            repeat,
+            modifiers,
+        } = event
         {
-            if self.preedit_visible {
+            if *down
+                && *repeat
+                && self.preedit_cursor.is_some()
+                && self.props.inline_edit
+                && !(self.props.multiline && modifiers.shift())
+                && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+            {
                 return EventResponse::Sink;
             }
-            self.retire_preedit();
-            ctx.input.retire_composition(ctx.dom.current());
+
+            if *down && self.preedit_cursor.is_some() {
+                if self.preedit_visible {
+                    match key {
+                        KeyCode::Tab => return EventResponse::Bubble,
+                        KeyCode::Enter | KeyCode::NumpadEnter => return EventResponse::Sink,
+                        _ => return EventResponse::Sink,
+                    }
+                }
+                self.retire_preedit();
+                ctx.input.retire_composition(ctx.dom.current());
+            }
         }
         if matches!(event, WidgetEvent::MouseButtonChanged { down: true, .. })
             && self.preedit_cursor.is_some()
@@ -827,6 +850,7 @@ impl Widget for TextBoxWidget {
             WidgetEvent::KeyChanged {
                 key,
                 down,
+                repeat,
                 modifiers,
                 ..
             } => {
@@ -956,7 +980,7 @@ impl Widget for TextBoxWidget {
                             if self.props.multiline && modifiers.shift() {
                                 action = Some(cosmic_text::Action::Enter);
                                 self.text_changed_by_cosmic.set(true);
-                            } else {
+                            } else if !repeat {
                                 self.activated = true;
                                 self.active = false;
                                 if ctx.input.focus() == Some(ctx.dom.current()) {

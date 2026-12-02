@@ -13,6 +13,8 @@ struct Editor {
     style: TextStyle,
     id: Option<WidgetId>,
     activated: bool,
+    inline_edit: bool,
+    multiline: bool,
 }
 
 impl Editor {
@@ -25,6 +27,8 @@ impl Editor {
             style: TextStyle::label(),
             id: None,
             activated: false,
+            inline_edit: true,
+            multiline: false,
         }
     }
 
@@ -33,6 +37,8 @@ impl Editor {
         yakui::constrained(Constraints::tight(Vec2::new(220.0, 80.0)), || {
             let response = TextBox::new()
                 .style(self.style.clone())
+                .inline_edit(self.inline_edit)
+                .multiline(self.multiline)
                 .show(self.text.as_str());
             self.id = Some(response.id);
             let response = response.into_inner();
@@ -89,6 +95,29 @@ impl Editor {
             pending.extend_from_slice(&node.children);
         }
         panic!("textbox has no RenderText child");
+    }
+}
+
+#[test]
+fn shift_enter_and_non_inline_repeats_keep_inserting_newlines() {
+    for (inline_edit, shift) in [(true, true), (false, false)] {
+        let mut p = Editor::new("base");
+        p.inline_edit = inline_edit;
+        p.multiline = true;
+        p.build();
+        p.focus();
+        p.key(KeyCode::Enter, true, shift);
+        p.build();
+        assert_eq!(p.text, "base\n");
+        assert!(!p.activated);
+
+        p.ui.handle_event(Event::KeyRepeated {
+            key: KeyCode::Enter,
+            modifiers: shift.then_some(Modifiers::SHIFT),
+        });
+        p.build();
+        assert_eq!(p.text, "base\n\n");
+        assert!(!p.activated);
     }
 }
 
@@ -378,4 +407,75 @@ fn cancelled_preedit_releases_keys_for_explicit_submission() {
         p.text, "saved draft",
         "retired cancellation rejects late commit"
     );
+}
+
+#[test]
+fn live_preedit_keeps_tab_navigation_in_the_widget_router() {
+    let mut ui = Yakui::new();
+    ui.set_surface_size(Vec2::new(240.0, 100.0));
+    ui.start();
+    let mut ids = [None, None];
+    yakui::column(|| {
+        ids[0] = Some(TextBox::new().show("first").id);
+        ids[1] = Some(TextBox::new().show("second").id);
+    });
+    ui.finish();
+    let [first, second] = ids.map(Option::unwrap);
+    ui.request_focus(Some(first));
+    ui.handle_event(Event::TextPreedit("é".into(), Some((0, 2))));
+    ui.handle_event(Event::KeyChanged {
+        key: KeyCode::Tab,
+        down: true,
+        modifiers: None,
+    });
+    ui.start();
+    yakui::column(|| {
+        TextBox::new().show("first");
+        TextBox::new().show("second");
+    });
+    ui.finish();
+    assert_eq!(ui.focused_widget(), Some(second));
+}
+
+#[test]
+fn confirmation_repeat_and_ignored_key_text_do_not_submit_or_retire_preedit() {
+    for key in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        let mut p = Editor::new("base");
+        p.build();
+        p.focus();
+        p.ui.handle_event(Event::TextPreedit("é".into(), Some((0, 2))));
+        p.ui.handle_event(Event::TextInput('\r'));
+        p.ui.handle_event(Event::ModifiersChanged(Modifiers::CONTROL));
+        p.ui.handle_event(Event::TextInput('x'));
+        p.ui.handle_event(Event::ModifiersChanged(Modifiers::default()));
+        p.key(key, true, false);
+        p.ui.handle_event(Event::TextPreedit(String::new(), None));
+        p.ui.handle_event(Event::KeyRepeated {
+            key,
+            modifiers: None,
+        });
+        p.ui.handle_event(Event::TextCommit("é".into()));
+        p.build();
+        assert_eq!(p.text, "baseé");
+        assert!(!p.activated);
+
+        p.ui.handle_event(Event::KeyRepeated {
+            key,
+            modifiers: None,
+        });
+        p.build();
+        assert!(
+            !p.activated,
+            "the held composition-confirmation repeat is sunk"
+        );
+
+        p.ui.handle_event(Event::KeyChanged {
+            key,
+            down: false,
+            modifiers: None,
+        });
+        p.key(key, true, false);
+        p.build();
+        assert!(p.activated, "a fresh confirmation after release may submit");
+    }
 }
